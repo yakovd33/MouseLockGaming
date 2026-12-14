@@ -1,0 +1,1140 @@
+import Combine
+import SwiftUI
+import UIKit
+import WebKit
+
+/// Root view controller owning the WKWebView, native iOS/iPadOS Pointer Lock lifecycle,
+/// Shift+Ctrl temporary cursor reveal, GCMouse hardware input forwarding,
+/// Full Screen mode with clear Exit Full Screen controls, and Desktop/Mobile site switching.
+final class GameBrowserViewController: UIViewController {
+
+    // MARK: - Pointer Lock & System Chrome State
+
+    private var isPointerLocked = false
+
+    /// True while the user holds Shift+Ctrl during Pointer Lock to temporarily reveal the cursor.
+    private var isCursorTemporarilyRevealed = false
+
+    /// Native pointer lock hides the OS cursor whenever locked AND not holding Shift+Ctrl.
+    override var prefersPointerLocked: Bool {
+        isPointerLocked && !isCursorTemporarilyRevealed
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        true
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        true
+    }
+
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        (isPointerLocked || isFullscreenMode) ? .all : []
+    }
+
+    override var canBecomeFirstResponder: Bool {
+        true
+    }
+
+    // MARK: - Keyboard Shortcuts
+
+    override var keyCommands: [UIKeyCommand]? {
+        var commands: [UIKeyCommand] = []
+
+        let focusURL = UIKeyCommand(
+            title: "Focus Address Bar",
+            action: #selector(handleFocusURLShortcut),
+            input: "l",
+            modifierFlags: .command
+        )
+        focusURL.wantsPriorityOverSystemBehavior = true
+        commands.append(focusURL)
+
+        if !isShowingHome {
+            let reload = UIKeyCommand(
+                title: "Reload Page",
+                action: #selector(handleReloadShortcut),
+                input: "r",
+                modifierFlags: .command
+            )
+            reload.wantsPriorityOverSystemBehavior = true
+            commands.append(reload)
+
+            let toggleFullscreen = UIKeyCommand(
+                title: isFullscreenMode ? "Exit Full Screen" : "Enter Full Screen",
+                action: #selector(handleToggleFullscreenShortcut),
+                input: "f",
+                modifierFlags: [.command, .shift]
+            )
+            toggleFullscreen.wantsPriorityOverSystemBehavior = true
+            commands.append(toggleFullscreen)
+        }
+
+        // Only intercept Esc when pointer is locked so games can still use Esc for menus when unlocked.
+        if isPointerLocked {
+            let escapeUnlock = UIKeyCommand(
+                title: "Unlock Mouse Pointer",
+                action: #selector(handleEscapeShortcut),
+                input: UIKeyCommand.inputEscape,
+                modifierFlags: []
+            )
+            escapeUnlock.wantsPriorityOverSystemBehavior = true
+            commands.append(escapeUnlock)
+        }
+
+        return commands
+    }
+
+    // MARK: - Core Components
+
+    private let settings = AppSettings.shared
+    private let bookmarkStore = BookmarkStore.shared
+    private let mouseManager = MouseManager()
+    private let keyboardMonitor = KeyboardModifierMonitor()
+    private let pointerLockBridge = PointerLockBridge()
+    private var cancellables = Set<AnyCancellable>()
+
+    private var webView: WKWebView!
+    private let topBar = BrowserTopBarView()
+    private var homeHostingController: UIHostingController<HomeView>?
+
+    private var webViewTopToBarConstraint: NSLayoutConstraint!
+    private var webViewTopToSuperviewConstraint: NSLayoutConstraint!
+    private var topBarTopConstraint: NSLayoutConstraint!
+
+    private var isShowingHome = true
+    private var isFullscreenMode = false
+    private var isTopBarCurrentlyHidden = false
+    private var hasLoadedAnyPage = false
+
+    private var loadingProgressObservation: NSKeyValueObservation?
+    private var isLoadingObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
+    private var canGoBackObservation: NSKeyValueObservation?
+    private var canGoForwardObservation: NSKeyValueObservation?
+
+    private var hudDismissWorkItem: DispatchWorkItem?
+    private var pillDimWorkItem: DispatchWorkItem?
+
+    /// Floating top-center pill shown in Full Screen or when Pointer Lock hides the toolbar.
+    /// Provides a clear "Exit Full Screen" button (or "Show Bar" when auto-hidden by lock).
+    private lazy var exitFullscreenPill: UIButton = {
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = UIColor(red: 0.08, green: 0.10, blue: 0.16, alpha: 0.86)
+        config.baseForegroundColor = UIColor.white.withAlphaComponent(0.92)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12)
+        config.imagePadding = 6
+
+        let button = UIButton(configuration: config)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        button.layer.borderWidth = 0.85
+        button.layer.cornerRadius = 14
+        button.clipsToBounds = true
+        button.alpha = 0
+        button.isHidden = true
+        button.accessibilityLabel = "Exit Full Screen"
+        button.addTarget(self, action: #selector(handleExitFullscreenOrRevealBar), for: .touchUpInside)
+        return button
+    }()
+
+    /// Brief non-interactive HUD banner showing pointer lock, Shift+Ctrl cursor reveal, and desktop mode notices.
+    private let hudToastContainer: UIView = {
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.backgroundColor = UIColor(red: 0.07, green: 0.09, blue: 0.14, alpha: 0.92)
+        container.layer.cornerRadius = 18
+        container.layer.borderWidth = 1
+        container.layer.borderColor = UIColor(red: 0.25, green: 0.72, blue: 0.52, alpha: 0.65).cgColor
+        container.clipsToBounds = true
+        container.alpha = 0
+        container.isUserInteractionEnabled = false
+        return container
+    }()
+
+    private let hudToastLabel: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.textColor = .white
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textAlignment = .center
+        label.numberOfLines = 2
+        return label
+    }()
+
+    // MARK: - Lifecycle
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.055, green: 0.067, blue: 0.086, alpha: 1.0)
+
+        setupPointerLockEngine()
+        setupWebView()
+        setupTopBarAndOverlays()
+        setupHomeOverlay()
+        setupObservers()
+        bindSettings()
+
+        // Ensure UIKit hides the pointer over the view whenever locked and not holding Shift+Ctrl.
+        view.addInteraction(UIPointerInteraction(delegate: self))
+
+        updateChromeState(animated: false)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        webView?.configuration.userContentController.removeScriptMessageHandler(
+            forName: PointerLockBridge.messageHandlerName
+        )
+    }
+
+    // MARK: - UIResponder Shift+Ctrl Fallback (for Simulator & UIKit key events)
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesBegan(presses, with: event)
+        if let flags = event?.modifierFlags {
+            let shiftCtrl = flags.contains(.shift) && flags.contains(.control)
+            if shiftCtrl {
+                handleShiftControlHeldChanged(true)
+            }
+        }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesEnded(presses, with: event)
+        if let flags = event?.modifierFlags {
+            let shiftCtrl = flags.contains(.shift) && flags.contains(.control)
+            if !shiftCtrl && isCursorTemporarilyRevealed {
+                handleShiftControlHeldChanged(false)
+            }
+        }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesCancelled(presses, with: event)
+        if isCursorTemporarilyRevealed {
+            handleShiftControlHeldChanged(false)
+        }
+    }
+
+    // MARK: - Setup
+
+    private func setupPointerLockEngine() {
+        pointerLockBridge.delegate = self
+
+        mouseManager.updateSettings(
+            sensitivity: settings.mouseSensitivity,
+            invertY: settings.invertY,
+            invertScroll: settings.invertScroll
+        )
+
+        mouseManager.onMouseMove = { [weak self] dx, dy, buttons in
+            guard let self, self.isPointerLocked, !self.isCursorTemporarilyRevealed else { return }
+            self.pointerLockBridge.sendMouseMove(dx: dx, dy: dy, buttons: buttons, in: self.webView)
+        }
+
+        mouseManager.onMouseButton = { [weak self] button, isDown, buttons in
+            guard let self else { return }
+            // Always allow button-release events (isDown == false) so held buttons cleanly release on unlock/peek.
+            if isDown {
+                guard self.isPointerLocked, !self.isCursorTemporarilyRevealed else { return }
+            }
+            self.pointerLockBridge.sendMouseButton(
+                button: button,
+                isDown: isDown,
+                buttons: buttons,
+                in: self.webView
+            )
+        }
+
+        mouseManager.onMouseScroll = { [weak self] dx, dy in
+            guard let self, self.isPointerLocked, !self.isCursorTemporarilyRevealed else { return }
+            self.pointerLockBridge.sendMouseWheel(dx: dx, dy: dy, in: self.webView)
+        }
+
+        mouseManager.onConnectionChanged = { [weak self] connected, name in
+            guard let self else { return }
+            self.settings.isMouseConnected = connected
+            self.settings.connectedMouseName = name
+        }
+
+        keyboardMonitor.onShiftControlChanged = { [weak self] isHeld in
+            self?.handleShiftControlHeldChanged(isHeld)
+        }
+
+        settings.isMouseConnected = mouseManager.isMouseConnected
+        settings.connectedMouseName = mouseManager.connectedMouseName
+    }
+
+    private func setupWebView() {
+        let contentController = WKUserContentController()
+        contentController.add(pointerLockBridge, name: PointerLockBridge.messageHandlerName)
+        for script in pointerLockBridge.makeUserScripts(forceDesktopInput: settings.forceDesktopInput) {
+            contentController.addUserScript(script)
+        }
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.defaultWebpagePreferences.preferredContentMode = settings.requestDesktopSite ? .desktop : .mobile
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsAirPlayForMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = false
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.customUserAgent = settings.requestDesktopSite ? PointerLockBridge.desktopUserAgent : nil
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.allowsBackForwardNavigationGestures = false
+        wv.isOpaque = false
+        wv.backgroundColor = UIColor(red: 0.055, green: 0.067, blue: 0.086, alpha: 1.0)
+        wv.scrollView.backgroundColor = UIColor(red: 0.055, green: 0.067, blue: 0.086, alpha: 1.0)
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.isHidden = true
+
+        self.webView = wv
+        view.addSubview(wv)
+
+        loadingProgressObservation = wv.observe(\.estimatedProgress, options: [.new]) { [weak self] webView, _ in
+            DispatchQueue.main.async {
+                self?.topBar.updateLoading(isLoading: webView.isLoading, progress: Float(webView.estimatedProgress))
+            }
+        }
+        isLoadingObservation = wv.observe(\.isLoading, options: [.new]) { [weak self] webView, _ in
+            DispatchQueue.main.async {
+                self?.topBar.updateLoading(isLoading: webView.isLoading, progress: Float(webView.estimatedProgress))
+            }
+        }
+        urlObservation = wv.observe(\.url, options: [.new]) { [weak self] webView, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isShowingHome else { return }
+                let currentURL = webView.url?.absoluteString ?? ""
+                self.topBar.updateURLText(currentURL)
+                self.refreshBookmarkState()
+            }
+        }
+        canGoBackObservation = wv.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshNavigationButtons() }
+        }
+        canGoForwardObservation = wv.observe(\.canGoForward, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshNavigationButtons() }
+        }
+    }
+
+    private func setupTopBarAndOverlays() {
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.delegate = self
+        topBar.updateDesktopMode(isDesktop: settings.requestDesktopSite)
+        topBar.updateSensitivity(settings.mouseSensitivity)
+
+        hudToastContainer.addSubview(hudToastLabel)
+
+        view.addSubview(topBar)
+        view.addSubview(exitFullscreenPill)
+        view.addSubview(hudToastContainer)
+
+        topBarTopConstraint = topBar.topAnchor.constraint(equalTo: view.topAnchor)
+        webViewTopToBarConstraint = webView.topAnchor.constraint(equalTo: topBar.bottomAnchor)
+        webViewTopToSuperviewConstraint = webView.topAnchor.constraint(equalTo: view.topAnchor)
+
+        NSLayoutConstraint.activate([
+            topBarTopConstraint,
+            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            webViewTopToBarConstraint,
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            exitFullscreenPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            exitFullscreenPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            exitFullscreenPill.heightAnchor.constraint(equalToConstant: 28),
+
+            hudToastContainer.topAnchor.constraint(equalTo: exitFullscreenPill.bottomAnchor, constant: 10),
+            hudToastContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            hudToastContainer.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            hudToastContainer.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+
+            hudToastLabel.topAnchor.constraint(equalTo: hudToastContainer.topAnchor, constant: 8),
+            hudToastLabel.bottomAnchor.constraint(equalTo: hudToastContainer.bottomAnchor, constant: -8),
+            hudToastLabel.leadingAnchor.constraint(equalTo: hudToastContainer.leadingAnchor, constant: 16),
+            hudToastLabel.trailingAnchor.constraint(equalTo: hudToastContainer.trailingAnchor, constant: -16)
+        ])
+    }
+
+    private func setupHomeOverlay() {
+        let homeView = HomeView(
+            bookmarkStore: bookmarkStore,
+            settings: settings,
+            onSelectGame: { [weak self] item in
+                self?.openURLString(item.urlString)
+            },
+            onOpenSettings: { [weak self] in
+                self?.presentSettingsSheet()
+            }
+        )
+
+        let hosting = UIHostingController(rootView: homeView)
+        hosting.view.translatesAutoresizingMaskIntoConstraints = false
+        hosting.view.backgroundColor = UIColor(red: 0.055, green: 0.067, blue: 0.086, alpha: 1.0)
+
+        addChild(hosting)
+        view.insertSubview(hosting.view, belowSubview: topBar)
+        NSLayoutConstraint.activate([
+            hosting.view.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            hosting.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            hosting.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        hosting.didMove(toParent: self)
+        self.homeHostingController = hosting
+    }
+
+    private func setupObservers() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handlePointerLockStateDidChange(_:)),
+            name: UIPointerLockState.didChangeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleApplicationWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+    }
+
+    private func bindSettings() {
+        Publishers.CombineLatest3(
+            settings.$mouseSensitivity,
+            settings.$invertY,
+            settings.$invertScroll
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] sensitivity, invertY, invertScroll in
+            self?.mouseManager.updateSettings(
+                sensitivity: sensitivity,
+                invertY: invertY,
+                invertScroll: invertScroll
+            )
+            self?.topBar.updateSensitivity(sensitivity)
+        }
+        .store(in: &cancellables)
+
+        settings.$requestDesktopSite
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isDesktop in
+                self?.applyDesktopSitePreference(isDesktop, showToast: true)
+            }
+            .store(in: &cancellables)
+
+        settings.$forceDesktopInput
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] forceDesktop in
+                self?.reinstallUserScripts(forceDesktopInput: forceDesktop)
+            }
+            .store(in: &cancellables)
+
+        bookmarkStore.$bookmarks
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshBookmarkState()
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Pointer Lock & Shift+Ctrl Cursor Reveal
+
+    private func setPointerLocked(_ locked: Bool, notifyWeb: Bool, showToast: Bool = true) {
+        if locked && isShowingHome {
+            return
+        }
+
+        let changed = (isPointerLocked != locked)
+        isPointerLocked = locked
+
+        if !locked {
+            isCursorTemporarilyRevealed = false
+            keyboardMonitor.reset()
+        }
+
+        // Update UIKit native pointer lock (hides OS cursor when locked) & edge gesture deferral
+        setNeedsUpdateOfPrefersPointerLocked()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+
+        // Disable WKWebView scroll/pan gestures while locked so left-click hold never triggers scrolling or drag-select.
+        let lockCaptured = locked && !isCursorTemporarilyRevealed
+        webView.scrollView.isScrollEnabled = !lockCaptured
+        webView.scrollView.panGestureRecognizer.isEnabled = !lockCaptured
+
+        // Activate / deactivate hardware mouse delta capture
+        mouseManager.setActive(lockCaptured)
+
+        // Sync lock state & CSS cursor hiding back to JS
+        if notifyWeb {
+            pointerLockBridge.notifyLockState(locked, in: webView)
+        } else {
+            pointerLockBridge.setCursorHidden(lockCaptured, in: webView)
+        }
+
+        // Keep WebView focused for hardware keyboard (WASD, Space, Shift, R, etc.)
+        if locked {
+            topBar.urlField.resignFirstResponder()
+            focusWebViewForKeyboardInput()
+            if changed && showToast {
+                showHUDToast(
+                    text: "Mouse Locked (Cursor Hidden) • Hold Shift+Ctrl to show cursor • Esc to unlock",
+                    accentColor: UIColor(red: 0.20, green: 0.78, blue: 0.54, alpha: 0.75),
+                    duration: 3.6
+                )
+            }
+        } else if changed {
+            hideHUDToast()
+        }
+
+        topBar.updatePointerLock(isLocked: locked)
+        updateChromeState(animated: true)
+    }
+
+    /// Temporarily reveals the cursor while holding Shift+Ctrl during Pointer Lock,
+    /// then hides and re-locks the cursor seamlessly when released.
+    private func handleShiftControlHeldChanged(_ isHeld: Bool) {
+        guard isPointerLocked else {
+            if isCursorTemporarilyRevealed {
+                isCursorTemporarilyRevealed = false
+                setNeedsUpdateOfPrefersPointerLocked()
+            }
+            return
+        }
+
+        guard isCursorTemporarilyRevealed != isHeld else { return }
+        isCursorTemporarilyRevealed = isHeld
+
+        // Toggle native OS cursor visibility, WKWebView scroll/pan, JS native-event guard & raw mouse capture
+        setNeedsUpdateOfPrefersPointerLocked()
+        webView.scrollView.isScrollEnabled = isHeld
+        webView.scrollView.panGestureRecognizer.isEnabled = isHeld
+        mouseManager.setActive(!isHeld)
+        pointerLockBridge.setCursorPeek(isHeld, in: webView)
+
+        if isHeld {
+            // Brighten floating exit pill so the user can click it easily while cursor is revealed
+            pillDimWorkItem?.cancel()
+            UIView.animate(withDuration: 0.15) {
+                if !self.exitFullscreenPill.isHidden {
+                    self.exitFullscreenPill.alpha = 0.96
+                }
+            }
+            showHUDToast(
+                text: "Cursor Visible — Release Shift+Ctrl to hide & resume lock",
+                accentColor: UIColor(red: 0.39, green: 0.56, blue: 0.98, alpha: 0.85),
+                duration: nil
+            )
+        } else {
+            hideHUDToast()
+            schedulePillDimmingIfNeeded()
+            focusWebViewForKeyboardInput()
+        }
+    }
+
+    @objc private func handlePointerLockStateDidChange(_ notification: Notification) {
+        // Ignore OS unlock transitions caused intentionally by holding Shift+Ctrl to show cursor.
+        guard !isCursorTemporarilyRevealed else { return }
+
+        let osLocked = view.window?.windowScene?.pointerLockState?.isLocked ?? false
+        if !osLocked && isPointerLocked {
+            // OS unlocked the pointer (e.g. Esc key or multitasking): immediately sync back to JS.
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+    }
+
+    @objc private func handleApplicationWillResignActive() {
+        isCursorTemporarilyRevealed = false
+        keyboardMonitor.reset()
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+    }
+
+    // MARK: - Navigation, Desktop Mode & Full Screen
+
+    func openURLString(_ rawInput: String) {
+        guard let url = resolveURL(from: rawInput) else { return }
+
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+
+        isShowingHome = false
+        isFullscreenMode = false
+        hasLoadedAnyPage = true
+
+        homeHostingController?.view.isHidden = true
+        webView.isHidden = false
+        topBar.updateURLText(url.absoluteString)
+
+        var request = URLRequest(url: url)
+        request.cachePolicy = .useProtocolCachePolicy
+        webView.load(request)
+
+        refreshNavigationButtons()
+        updateChromeState(animated: true)
+        focusWebViewForKeyboardInput()
+    }
+
+    private func showHome() {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+
+        isShowingHome = true
+        isFullscreenMode = false
+
+        topBar.urlField.resignFirstResponder()
+        topBar.updateURLText("")
+        webView.isHidden = true
+        homeHostingController?.view.isHidden = false
+
+        refreshNavigationButtons()
+        updateChromeState(animated: true)
+    }
+
+    private func setFullscreenMode(_ fullscreen: Bool) {
+        guard !isShowingHome else { return }
+        isFullscreenMode = fullscreen
+        topBar.urlField.resignFirstResponder()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        updateChromeState(animated: true)
+
+        if fullscreen {
+            focusWebViewForKeyboardInput()
+        }
+    }
+
+    private func applyDesktopSitePreference(_ isDesktop: Bool, showToast: Bool) {
+        topBar.updateDesktopMode(isDesktop: isDesktop)
+        webView.configuration.defaultWebpagePreferences.preferredContentMode = isDesktop ? .desktop : .mobile
+        webView.customUserAgent = isDesktop ? PointerLockBridge.desktopUserAgent : nil
+
+        if hasLoadedAnyPage && !isShowingHome {
+            webView.reload()
+            if showToast {
+                showHUDToast(
+                    text: isDesktop ? "Desktop Version Requested" : "Mobile Version Requested",
+                    accentColor: UIColor(red: 0.39, green: 0.56, blue: 0.98, alpha: 0.80),
+                    duration: 2.0
+                )
+            }
+        }
+    }
+
+    private func resolveURL(from input: String) -> URL? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let explicitURL = URL(string: trimmed),
+           let scheme = explicitURL.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return explicitURL
+        }
+
+        let looksLikeHost = (!trimmed.contains(" ") && trimmed.contains("."))
+            || trimmed.lowercased().hasPrefix("localhost")
+
+        if looksLikeHost, let httpsURL = URL(string: "https://\(trimmed)") {
+            return httpsURL
+        }
+
+        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+        return URL(string: "https://www.google.com/search?q=\(encoded)")
+    }
+
+    private func reinstallUserScripts(forceDesktopInput: Bool) {
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        for script in pointerLockBridge.makeUserScripts(forceDesktopInput: forceDesktopInput) {
+            controller.addUserScript(script)
+        }
+        if hasLoadedAnyPage && !isShowingHome {
+            webView.reload()
+        }
+    }
+
+    private func focusWebViewForKeyboardInput() {
+        guard !isShowingHome, !topBar.urlField.isFirstResponder else { return }
+        if !webView.isFirstResponder {
+            webView.becomeFirstResponder()
+        }
+    }
+
+    // MARK: - Chrome Visibility & HUD
+
+    private func updateChromeState(animated: Bool) {
+        let shouldHideTopBar = !isShowingHome && (isPointerLocked || isFullscreenMode)
+        isTopBarCurrentlyHidden = shouldHideTopBar
+
+        let barHeight = max(topBar.bounds.height, 56 + view.safeAreaInsets.top)
+        topBarTopConstraint.constant = shouldHideTopBar ? -barHeight : 0
+
+        if shouldHideTopBar {
+            webViewTopToBarConstraint.isActive = false
+            webViewTopToSuperviewConstraint.isActive = true
+        } else {
+            webViewTopToSuperviewConstraint.isActive = false
+            webViewTopToBarConstraint.isActive = true
+        }
+
+        let showPill = shouldHideTopBar && !isShowingHome
+        if showPill {
+            exitFullscreenPill.isHidden = false
+            updateExitPillAppearance()
+        }
+
+        let animations = {
+            self.topBar.alpha = shouldHideTopBar ? 0 : 1
+            self.exitFullscreenPill.alpha = showPill ? 0.92 : 0
+            self.view.layoutIfNeeded()
+        }
+
+        let completion: (Bool) -> Void = { _ in
+            if !showPill {
+                self.exitFullscreenPill.isHidden = true
+                self.pillDimWorkItem?.cancel()
+            } else {
+                self.schedulePillDimmingIfNeeded()
+            }
+        }
+
+        if animated {
+            UIView.animate(
+                withDuration: 0.24,
+                delay: 0,
+                options: [.curveEaseInOut, .allowUserInteraction],
+                animations: animations,
+                completion: completion
+            )
+        } else {
+            animations()
+            completion(true)
+        }
+
+        refreshNavigationButtons()
+    }
+
+    private func updateExitPillAppearance() {
+        var config = exitFullscreenPill.configuration ?? UIButton.Configuration.filled()
+        if isFullscreenMode {
+            config.image = UIImage(
+                systemName: "arrow.down.right.and.arrow.up.left",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+            )
+            config.title = "Exit Full Screen"
+            config.baseForegroundColor = UIColor.white.withAlphaComponent(0.95)
+            exitFullscreenPill.accessibilityLabel = "Exit Full Screen"
+        } else {
+            config.image = UIImage(
+                systemName: "chevron.down",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+            )
+            config.title = isPointerLocked ? "Unlock & Show Bar" : "Show Bar"
+            config.baseForegroundColor = isPointerLocked
+                ? UIColor(red: 0.35, green: 0.94, blue: 0.68, alpha: 0.96)
+                : UIColor.white.withAlphaComponent(0.88)
+            exitFullscreenPill.accessibilityLabel = "Show Browser Toolbar"
+        }
+
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 11, weight: .semibold)
+            return out
+        }
+        exitFullscreenPill.configuration = config
+    }
+
+    private func schedulePillDimmingIfNeeded() {
+        pillDimWorkItem?.cancel()
+        guard !exitFullscreenPill.isHidden, !isCursorTemporarilyRevealed else { return }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, !self.exitFullscreenPill.isHidden, !self.isCursorTemporarilyRevealed else { return }
+            UIView.animate(withDuration: 0.45) {
+                self.exitFullscreenPill.alpha = 0.42
+            }
+        }
+        pillDimWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: workItem)
+    }
+
+    private func refreshNavigationButtons() {
+        topBar.updateNavigation(
+            canGoBack: webView.canGoBack,
+            canGoForward: webView.canGoForward,
+            isShowingHome: isShowingHome
+        )
+        refreshBookmarkState()
+    }
+
+    private func refreshBookmarkState() {
+        guard !isShowingHome, let currentURL = webView.url?.absoluteString, !currentURL.isEmpty else {
+            topBar.updateBookmarkState(isBookmarked: false)
+            return
+        }
+        topBar.updateBookmarkState(isBookmarked: bookmarkStore.isBookmarked(urlString: currentURL))
+    }
+
+    private func showHUDToast(text: String, accentColor: UIColor, duration: TimeInterval?) {
+        hudDismissWorkItem?.cancel()
+        hudToastLabel.text = text
+        hudToastContainer.layer.borderColor = accentColor.cgColor
+
+        UIView.animate(withDuration: 0.2) {
+            self.hudToastContainer.alpha = 1
+        }
+
+        if let duration {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.hideHUDToast()
+            }
+            hudDismissWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: workItem)
+        }
+    }
+
+    private func hideHUDToast() {
+        hudDismissWorkItem?.cancel()
+        UIView.animate(withDuration: 0.2) {
+            self.hudToastContainer.alpha = 0
+        }
+    }
+
+    // MARK: - Actions & Keyboard Shortcuts
+
+    @objc private func handleExitFullscreenOrRevealBar() {
+        isFullscreenMode = false
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        } else {
+            updateChromeState(animated: true)
+        }
+    }
+
+    @objc private func handleFocusURLShortcut() {
+        isFullscreenMode = false
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        } else if isTopBarCurrentlyHidden {
+            updateChromeState(animated: true)
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.topBar.focusURLField()
+        }
+    }
+
+    @objc private func handleReloadShortcut() {
+        guard !isShowingHome else { return }
+        webView.reload()
+    }
+
+    @objc private func handleToggleFullscreenShortcut() {
+        guard !isShowingHome else { return }
+        setFullscreenMode(!isFullscreenMode)
+    }
+
+    @objc private func handleEscapeShortcut() {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+    }
+
+    private func presentBookmarkSheetForCurrentPage() {
+        guard !isShowingHome,
+              let currentURL = webView.url?.absoluteString,
+              !currentURL.isEmpty else {
+            return
+        }
+
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+
+        let existing = bookmarkStore.bookmark(matching: currentURL)
+        let defaultTitle = (webView.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? (webView.title ?? "")
+            : (webView.url?.host?.replacingOccurrences(of: "www.", with: "") ?? "")
+
+        let sheet = AddBookmarkSheet(
+            initialTitle: existing?.title ?? defaultTitle,
+            initialURL: existing?.urlString ?? currentURL,
+            initialSubtitle: existing?.subtitle ?? "",
+            isEditing: existing != nil,
+            onSave: { [weak self] title, rawURL, subtitle in
+                guard let self else { return }
+                if let existing {
+                    self.bookmarkStore.updateBookmark(
+                        id: existing.id,
+                        title: title,
+                        rawURL: rawURL,
+                        subtitle: subtitle
+                    )
+                    self.showHUDToast(
+                        text: "Bookmark Updated",
+                        accentColor: UIColor(red: 0.98, green: 0.75, blue: 0.15, alpha: 0.85),
+                        duration: 2.0
+                    )
+                } else {
+                    self.bookmarkStore.addBookmark(title: title, rawURL: rawURL, subtitle: subtitle)
+                    self.showHUDToast(
+                        text: "Saved to Custom URLs",
+                        accentColor: UIColor(red: 0.98, green: 0.75, blue: 0.15, alpha: 0.85),
+                        duration: 2.0
+                    )
+                }
+            },
+            onDelete: existing.map { item in
+                { [weak self] in
+                    self?.bookmarkStore.deleteBookmark(id: item.id)
+                    self?.showHUDToast(
+                        text: "Removed from Bookmarks",
+                        accentColor: UIColor.white.withAlphaComponent(0.35),
+                        duration: 2.0
+                    )
+                }
+            }
+        )
+
+        let hosting = UIHostingController(rootView: sheet)
+        hosting.modalPresentationStyle = .pageSheet
+        if let presentation = hosting.sheetPresentationController {
+            presentation.detents = [.medium()]
+            presentation.prefersGrabberVisible = true
+        }
+        hosting.overrideUserInterfaceStyle = .dark
+        present(hosting, animated: true)
+    }
+
+    private func presentSettingsSheet() {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+        let settingsView = SettingsView(
+            settings: settings,
+            isBrowsing: !isShowingHome,
+            isFullscreen: isFullscreenMode,
+            onToggleFullscreen: { [weak self] in
+                guard let self else { return }
+                self.setFullscreenMode(!self.isFullscreenMode)
+            }
+        )
+        let hosting = UIHostingController(rootView: settingsView)
+        hosting.modalPresentationStyle = .formSheet
+        hosting.overrideUserInterfaceStyle = .dark
+        present(hosting, animated: true)
+    }
+}
+
+// MARK: - UIPointerInteractionDelegate
+
+extension GameBrowserViewController: UIPointerInteractionDelegate {
+
+    func pointerInteraction(
+        _ interaction: UIPointerInteraction,
+        styleFor region: UIPointerRegion
+    ) -> UIPointerStyle? {
+        if isPointerLocked && !isCursorTemporarilyRevealed {
+            return UIPointerStyle.hidden()
+        }
+        return nil
+    }
+}
+
+// MARK: - PointerLockBridgeDelegate
+
+extension GameBrowserViewController: PointerLockBridgeDelegate {
+
+    func pointerLockBridgeDidRequestLock(from frame: WKFrameInfo) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isShowingHome else { return }
+            self.pointerLockBridge.setTargetFrame(frame)
+            self.setPointerLocked(true, notifyWeb: true)
+        }
+    }
+
+    func pointerLockBridgeDidRequestUnlock(from frame: WKFrameInfo) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+    }
+}
+
+// MARK: - BrowserTopBarDelegate
+
+extension GameBrowserViewController: BrowserTopBarDelegate {
+
+    func topBarDidTapHome(_ topBar: BrowserTopBarView) {
+        showHome()
+    }
+
+    func topBarDidTapBack(_ topBar: BrowserTopBarView) {
+        if webView.canGoBack {
+            webView.goBack()
+        }
+    }
+
+    func topBarDidTapForward(_ topBar: BrowserTopBarView) {
+        if webView.canGoForward {
+            webView.goForward()
+        }
+    }
+
+    func topBarDidTapReloadOrStop(_ topBar: BrowserTopBarView) {
+        if webView.isLoading {
+            webView.stopLoading()
+        } else {
+            webView.reload()
+        }
+    }
+
+    func topBar(_ topBar: BrowserTopBarView, didSubmitInput text: String) {
+        openURLString(text)
+    }
+
+    func topBarDidTapBookmark(_ topBar: BrowserTopBarView) {
+        presentBookmarkSheetForCurrentPage()
+    }
+
+    func topBarDidTapPointerLockToggle(_ topBar: BrowserTopBarView) {
+        guard !isShowingHome else { return }
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        } else {
+            // Manual lock fallback targets main frame (JS polyfill selects largest canvas)
+            pointerLockBridge.clearTargetFrame()
+            setPointerLocked(true, notifyWeb: true)
+        }
+    }
+
+    func topBarDidTapDesktopModeToggle(_ topBar: BrowserTopBarView) {
+        settings.requestDesktopSite.toggle()
+    }
+
+    func topBarDidTapFullscreen(_ topBar: BrowserTopBarView) {
+        setFullscreenMode(true)
+    }
+
+    func topBarDidTapSettings(_ topBar: BrowserTopBarView) {
+        presentSettingsSheet()
+    }
+
+    func topBarDidEndEditingURL(_ topBar: BrowserTopBarView) {
+        focusWebViewForKeyboardInput()
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension GameBrowserViewController: WKNavigationDelegate {
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        preferences.preferredContentMode = settings.requestDesktopSite ? .desktop : .mobile
+        preferences.allowsContentJavaScript = true
+        decisionHandler(.allow, preferences)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+        pointerLockBridge.clearTargetFrame()
+        refreshNavigationButtons()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        refreshNavigationButtons()
+        if !isShowingHome {
+            topBar.updateURLText(webView.url?.absoluteString ?? "")
+            focusWebViewForKeyboardInput()
+        }
+    }
+}
+
+// MARK: - WKUIDelegate
+
+extension GameBrowserViewController: WKUIDelegate {
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        if isPointerLocked {
+            setPointerLocked(false, notifyWeb: true, showToast: false)
+        }
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        present(alert, animated: true)
+    }
+}
