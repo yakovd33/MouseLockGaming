@@ -38,12 +38,14 @@ Apple's WebKit on iOS and iPadOS does **not** implement the W3C Pointer Lock API
 - **Force Desktop Input Spoofing**: Overrides `navigator.maxTouchPoints = 0` and `(pointer: fine)` / `(pointer: coarse)` media queries so games load desktop mouse & keyboard controls instead of mobile touch joysticks.
 - **True Full Screen with Easy Exit**: Collapse the browser chrome edge-to-edge (hiding status bar & home indicator and deferring screen-edge gestures) with a clear floating **`Exit Full Screen`** pill and `Cmd + Shift + F` shortcut.
 - **Persistent Mouse Sensitivity**: Adjust sensitivity from `0.2x` to `3.0x` (with quick presets `0.5x`–`2.5x`, fine `±0.05x` steppers, Invert Y-Axis, and Invert Scroll) remembered automatically across launches.
+- **Keyboard Compatibility Mode**: WebKit's native keyboard events are used by default. If a game does not respond, try enabling Keyboard Compatibility Mode in Settings and tap the game to focus it. Some games reject simulated events and may only work with the default mode.
 
 ### Console-Style Game Launcher & Bookmarks
 - **My Custom URLs Top Slider**: Horizontally scrollable carousel at the top of the home screen for your personal bookmarks.
 - **One-Tap In-Page Bookmarking**: Tap the **★** icon inside the address bar while on any page to save, rename, tag, or remove it immediately.
 - **Curated Game Catalog & Port Directories**:
   - **Featured Browser Games**: *Black Rain: Last District*, *Krunker.io*, *Deadshot.io*, *Voxiom.io*, *Kirka.io*, *Shell Shockers*, *Slow Roads*, *1v1.LOL*
+  - **Genre Collections**: Shooters & Battle Royale, Racing & Driving, Sandbox & Survival, and Puzzle & Party. Search includes games in every collection.
   - **Classic Browser Ports**: *GTA: Vice City* (Ported2Browser), *Counter-Strike 1.6*, *DOOM*, *Quake*, *Duke Nukem 3D*, *Wolfenstein 3D*, *Minecraft Classic*, *Tomb Raider (OpenLara)*
   - **Browser Port Directories & Retro Hubs**: *Ported2Browser*, *DOS.Zone*, *Emupedia*, *ClassicReload*, *PlayClassic.games*, *Internet Archive MS-DOS*, *PlayDOSGames*, *XT-DOS*
   - **Gaming Websites & Portals**: *CrazyGames*, *Poki*, *itch.io Web Games*, *GeForce NOW*
@@ -150,5 +152,7 @@ iPadOS natively hides the system pointer when `prefersPointerLocked` is active. 
 ## Notes & Troubleshooting
 
 - **Manual Lock Toggle**: If a game doesn't automatically call `requestPointerLock()`, tap the **Lock Mouse** pill in the top toolbar to force-lock onto the active `<canvas>`.
+- **Game Menus**: If a menu does not respond while locked, press **Esc** to unlock and click the game's play button normally. Games may reject simulated clicks; when possible, start the game before manually locking the mouse.
 - **Bring-Your-Own-Assets Ports**: Some WebAssembly engine ports listed on external directories (such as *Half-Life* via WebXash or full *DOOM* WADs) may ask for your own legally owned game asset files in-browser.
+- **External Games**: Availability, controls, and compatibility with iOS/iPadOS WebKit vary by game and can change over time.
 - **Resetting Thumbnails or Settings**: Open **Settings** (gear icon) to clear cached thumbnails or reset all input preferences to defaults.

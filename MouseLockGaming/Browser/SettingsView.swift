@@ -18,6 +18,7 @@ struct SettingsView: View {
                 hardwareStatusSection
                 cursorVisibilityNoteSection
                 mouseControlsSection
+                keyboardInputSection
                 browserDisplaySection
                 iphoneAssistiveTouchTipSection
                 keyboardShortcutsSection
@@ -60,8 +61,39 @@ struct SettingsView: View {
                 }
             }
             .padding(.vertical, 2)
+
+            HStack(spacing: 12) {
+                Image(systemName: "keyboard")
+                    .font(.title3)
+                    .foregroundStyle(settings.isKeyboardConnected ? Color(hex: "22C55E") : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(settings.isKeyboardConnected ? "Hardware Keyboard Connected" : "No Hardware Keyboard Detected")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Connect a Bluetooth or USB keyboard for hardware controls.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
         } header: {
             Text("Input Device")
+        }
+    }
+
+    private var keyboardInputSection: some View {
+        Section {
+            Toggle(isOn: $settings.keyboardCompatibilityMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keyboard Compatibility Mode")
+                    Text("Try this if a game does not respond to the default keyboard input.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Keyboard")
+        } footer: {
+            Text("The default uses WebKit's native keyboard events. Compatibility mode forwards simulated events, which some games may reject. Tap the game to focus it after changing modes.")
         }
     }
 
@@ -182,6 +214,15 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Force Desktop Input")
                     Text("Spoofs maxTouchPoints = 0 and fine pointer queries")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle(isOn: $settings.virtualGamepadMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Virtual Gamepad")
+                    Text("Exposes a standard gamepad mapped from WASD, Space, Shift, E/F and mouse buttons")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

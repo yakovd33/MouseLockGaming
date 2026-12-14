@@ -43,7 +43,116 @@ struct GameItem: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
+struct GameCategory: Identifiable {
+    let title: String
+    let subtitle: String
+    let symbolName: String
+    let accentHex: String
+    let games: [GameItem]
+
+    var id: String { title }
+}
+
 extension GameItem {
+    static let genreCategories: [GameCategory] = [
+        GameCategory(
+            title: "Shooters & Battle Royale",
+            subtitle: "Arena matches and last-player-standing games",
+            symbolName: "scope",
+            accentHex: "F97316",
+            games: [
+                GameItem(id: UUID(uuidString: "E5000001-0000-4000-8000-000000000001")!,
+                         title: "ev.io", urlString: "https://ev.io/",
+                         subtitle: "Shooter • Arena", symbolName: "scope",
+                         accentHexStart: "7C3AED", accentHexEnd: "1E3A8A"),
+                GameItem(id: UUID(uuidString: "E5000001-0000-4000-8000-000000000002")!,
+                         title: "Venge.io", urlString: "https://venge.io/",
+                         subtitle: "Shooter • Multiplayer", symbolName: "target",
+                         accentHexStart: "DC2626", accentHexEnd: "7C2D12"),
+                GameItem(id: UUID(uuidString: "E5000001-0000-4000-8000-000000000003")!,
+                         title: "Suroi", urlString: "https://suroi.io/",
+                         subtitle: "Battle Royale • Multiplayer", symbolName: "bolt.shield.fill",
+                         accentHexStart: "059669", accentHexEnd: "14532D"),
+                GameItem(id: UUID(uuidString: "E5000001-0000-4000-8000-000000000004")!,
+                         title: "Zombs Royale", urlString: "https://zombsroyale.io/",
+                         subtitle: "Battle Royale • Multiplayer", symbolName: "shield.fill",
+                         accentHexStart: "CA8A04", accentHexEnd: "92400E"),
+                GameItem(id: UUID(uuidString: "E5000001-0000-4000-8000-000000000005")!,
+                         title: "diep.io", urlString: "https://diep.io/",
+                         subtitle: "Shooter • Tanks", symbolName: "circle.hexagongrid.fill",
+                         accentHexStart: "2563EB", accentHexEnd: "312E81")
+            ]
+        ),
+        GameCategory(
+            title: "Racing & Driving",
+            subtitle: "Racing tracks and kart battles",
+            symbolName: "car.fill",
+            accentHex: "38BDF8",
+            games: [
+                GameItem(id: UUID(uuidString: "E5000002-0000-4000-8000-000000000001")!,
+                         title: "Smash Karts", urlString: "https://smashkarts.io/",
+                         subtitle: "Racing • Kart Battle", symbolName: "car.fill",
+                         accentHexStart: "EA580C", accentHexEnd: "BE123C"),
+                GameItem(id: UUID(uuidString: "E5000002-0000-4000-8000-000000000002")!,
+                         title: "PolyTrack", urlString: "https://polytrack.io/",
+                         subtitle: "Racing • Time Trial", symbolName: "flag.checkered",
+                         accentHexStart: "0891B2", accentHexEnd: "1D4ED8")
+            ]
+        ),
+        GameCategory(
+            title: "Sandbox & Survival",
+            subtitle: "Build, explore and experiment",
+            symbolName: "cube.fill",
+            accentHex: "22C55E",
+            games: [
+                GameItem(id: UUID(uuidString: "E5000003-0000-4000-8000-000000000001")!,
+                         title: "Bloxd.io", urlString: "https://bloxd.io/",
+                         subtitle: "Sandbox • Multiplayer", symbolName: "cube.fill",
+                         accentHexStart: "16A34A", accentHexEnd: "166534"),
+                GameItem(id: UUID(uuidString: "E5000003-0000-4000-8000-000000000002")!,
+                         title: "Starve.io", urlString: "https://starve.io/",
+                         subtitle: "Survival • Crafting", symbolName: "leaf.fill",
+                         accentHexStart: "65A30D", accentHexEnd: "14532D"),
+                GameItem(id: UUID(uuidString: "E5000003-0000-4000-8000-000000000003")!,
+                         title: "MooMoo.io", urlString: "https://moomoo.io/",
+                         subtitle: "Survival • Multiplayer", symbolName: "hammer.fill",
+                         accentHexStart: "D97706", accentHexEnd: "78350F"),
+                GameItem(id: UUID(uuidString: "E5000003-0000-4000-8000-000000000004")!,
+                         title: "Sandspiel", urlString: "https://sandspiel.club/",
+                         subtitle: "Sandbox • Simulation", symbolName: "sparkles",
+                         accentHexStart: "DB2777", accentHexEnd: "7E22CE")
+            ]
+        ),
+        GameCategory(
+            title: "Puzzle & Party",
+            subtitle: "Brain teasers, drawing and wordplay",
+            symbolName: "puzzlepiece.extension.fill",
+            accentHex: "F472B6",
+            games: [
+                GameItem(id: UUID(uuidString: "E5000004-0000-4000-8000-000000000001")!,
+                         title: "TETR.IO", urlString: "https://tetr.io/",
+                         subtitle: "Puzzle • Multiplayer", symbolName: "square.grid.3x3.fill",
+                         accentHexStart: "7C3AED", accentHexEnd: "312E81"),
+                GameItem(id: UUID(uuidString: "E5000004-0000-4000-8000-000000000002")!,
+                         title: "2048", urlString: "https://play2048.co/",
+                         subtitle: "Puzzle • Numbers", symbolName: "square.grid.3x3.fill",
+                         accentHexStart: "D97706", accentHexEnd: "B45309"),
+                GameItem(id: UUID(uuidString: "E5000004-0000-4000-8000-000000000003")!,
+                         title: "Little Alchemy 2", urlString: "https://littlealchemy2.com/",
+                         subtitle: "Puzzle • Crafting", symbolName: "flask.fill",
+                         accentHexStart: "0891B2", accentHexEnd: "0F766E"),
+                GameItem(id: UUID(uuidString: "E5000004-0000-4000-8000-000000000004")!,
+                         title: "skribbl.io", urlString: "https://skribbl.io/",
+                         subtitle: "Party • Drawing", symbolName: "paintbrush.fill",
+                         accentHexStart: "E11D48", accentHexEnd: "7E22CE"),
+                GameItem(id: UUID(uuidString: "E5000004-0000-4000-8000-000000000005")!,
+                         title: "Quick, Draw!", urlString: "https://quickdraw.withgoogle.com/",
+                         subtitle: "Drawing • Guessing", symbolName: "pencil",
+                         accentHexStart: "EAB308", accentHexEnd: "EA580C")
+            ]
+        )
+    ]
+
     static let featuredGames: [GameItem] = [
         GameItem(
             id: UUID(uuidString: "A1000001-0000-4000-8000-000000000001")!,

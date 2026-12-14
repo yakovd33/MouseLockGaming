@@ -15,12 +15,14 @@
 		100000060000000000000001 /* MouseManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000060000000000000001 /* MouseManager.swift */; };
 		100000070000000000000001 /* PointerLockBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000070000000000000001 /* PointerLockBridge.swift */; };
 		100000170000000000000001 /* KeyboardModifierMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000180000000000000001 /* KeyboardModifierMonitor.swift */; };
+		100000180000000000000001 /* KeyboardManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000190000000000000001 /* KeyboardManager.swift */; };
 		100000080000000000000001 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000080000000000000001 /* HomeView.swift */; };
 		100000090000000000000001 /* GameCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000090000000000000001 /* GameCardView.swift */; };
 		100000100000000000000001 /* AddBookmarkSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000100000000000000001 /* AddBookmarkSheet.swift */; };
 		100000110000000000000001 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000110000000000000001 /* AppSettings.swift */; };
 		100000120000000000000001 /* GameItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000120000000000000001 /* GameItem.swift */; };
 		100000130000000000000001 /* BookmarkStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000130000000000000001 /* BookmarkStore.swift */; };
+		100000A10000000000000001 /* PlayStatsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000A10000000000000001 /* PlayStatsStore.swift */; };
 		100000140000000000000001 /* ThumbnailService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000140000000000000001 /* ThumbnailService.swift */; };
 		100000150000000000000001 /* PointerLockPolyfill.js in Resources */ = {isa = PBXBuildFile; fileRef = 200000150000000000000001 /* PointerLockPolyfill.js */; };
 		100000160000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000160000000000000001 /* Assets.xcassets */; };
@@ -36,12 +38,14 @@
 		200000060000000000000001 /* MouseManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseManager.swift; sourceTree = "<group>"; };
 		200000070000000000000001 /* PointerLockBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointerLockBridge.swift; sourceTree = "<group>"; };
 		200000180000000000000001 /* KeyboardModifierMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardModifierMonitor.swift; sourceTree = "<group>"; };
+		200000190000000000000001 /* KeyboardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardManager.swift; sourceTree = "<group>"; };
 		200000080000000000000001 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		200000090000000000000001 /* GameCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameCardView.swift; sourceTree = "<group>"; };
 		200000100000000000000001 /* AddBookmarkSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddBookmarkSheet.swift; sourceTree = "<group>"; };
 		200000110000000000000001 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
 		200000120000000000000001 /* GameItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameItem.swift; sourceTree = "<group>"; };
 		200000130000000000000001 /* BookmarkStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookmarkStore.swift; sourceTree = "<group>"; };
+		200000A10000000000000001 /* PlayStatsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayStatsStore.swift; sourceTree = "<group>"; };
 		200000140000000000000001 /* ThumbnailService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailService.swift; sourceTree = "<group>"; };
 		200000150000000000000001 /* PointerLockPolyfill.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = PointerLockPolyfill.js; sourceTree = "<group>"; };
 		200000160000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -113,6 +117,7 @@
 				200000060000000000000001 /* MouseManager.swift */,
 				200000070000000000000001 /* PointerLockBridge.swift */,
 				200000180000000000000001 /* KeyboardModifierMonitor.swift */,
+				200000190000000000000001 /* KeyboardManager.swift */,
 			);
 			path = PointerLock;
 			sourceTree = "<group>";
@@ -133,6 +138,7 @@
 				200000110000000000000001 /* AppSettings.swift */,
 				200000120000000000000001 /* GameItem.swift */,
 				200000130000000000000001 /* BookmarkStore.swift */,
+				200000A10000000000000001 /* PlayStatsStore.swift */,
 				200000140000000000000001 /* ThumbnailService.swift */,
 			);
 			path = Services;
@@ -226,12 +232,14 @@
 				100000060000000000000001 /* MouseManager.swift in Sources */,
 				100000070000000000000001 /* PointerLockBridge.swift in Sources */,
 				100000170000000000000001 /* KeyboardModifierMonitor.swift in Sources */,
+				100000180000000000000001 /* KeyboardManager.swift in Sources */,
 				100000080000000000000001 /* HomeView.swift in Sources */,
 				100000090000000000000001 /* GameCardView.swift in Sources */,
 				100000100000000000000001 /* AddBookmarkSheet.swift in Sources */,
 				100000110000000000000001 /* AppSettings.swift in Sources */,
 				100000120000000000000001 /* GameItem.swift in Sources */,
 				100000130000000000000001 /* BookmarkStore.swift in Sources */,
+				100000A10000000000000001 /* PlayStatsStore.swift in Sources */,
 				100000140000000000000001 /* ThumbnailService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

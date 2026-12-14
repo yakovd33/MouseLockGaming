@@ -5,10 +5,73 @@
     return;
   }
 
+  // Keep the pristine dispatcher: some games wrap dispatchEvent and swallow synthetic events.
+  const nativeDispatchEvent = EventTarget.prototype.dispatchEvent;
+  const dispatchTo = (t, e) => nativeDispatchEvent.call(t, e);
+
+  // Some games ignore events whose isTrusted is false, so listeners for mouse input
+  // see synthetic events through a proxy that reports them as trusted.
+  const TRUSTED_CHECKED_EVENTS = new Set([
+    'mousemove', 'mousedown', 'mouseup', 'click',
+    'pointermove', 'pointerdown', 'pointerup', 'wheel'
+  ]);
+  const listenerWrappers = new WeakMap();
+  const nativeAddEventListener = EventTarget.prototype.addEventListener;
+  const nativeRemoveEventListener = EventTarget.prototype.removeEventListener;
+
+  function wrapListener(listener, type, options) {
+    if (!listener || !TRUSTED_CHECKED_EVENTS.has(type)) {
+      return listener;
+    }
+    const capture = typeof options === 'boolean' ? options : Boolean(options && options.capture);
+    const key = `${type}:${capture}`;
+    let byKey = listenerWrappers.get(listener);
+    if (!byKey) {
+      byKey = new Map();
+      listenerWrappers.set(listener, byKey);
+    }
+    let wrapper = byKey.get(key);
+    if (!wrapper) {
+      wrapper = function (event) {
+        if (!event || !event.__mlgSynthetic) {
+          return typeof listener === 'function'
+            ? listener.apply(this, arguments)
+            : listener.handleEvent(event);
+        }
+        const trusted = new Proxy(event, {
+          get(target, prop) {
+            if (prop === 'isTrusted') {
+              return true;
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          }
+        });
+        return typeof listener === 'function'
+          ? listener.call(this, trusted)
+          : listener.handleEvent(trusted);
+      };
+      byKey.set(key, wrapper);
+    }
+    return wrapper;
+  }
+
+  EventTarget.prototype.addEventListener = function (type, listener, options) {
+    return nativeAddEventListener.call(this, type, wrapListener(listener, type, options), options);
+  };
+  EventTarget.prototype.removeEventListener = function (type, listener, options) {
+    return nativeRemoveEventListener.call(this, type, wrapListener(listener, type, options), options);
+  };
+
   let isLocked = false;
+  let isManuallyLocked = false;
   let isCursorPeek = false;
+  let nativeKeyboardEnabled = false;
+  let virtualGamepadEnabled = false;
   let lockedElement = null;
   let requestedElement = null;
+  let lastFocusedFramePostTime = 0;
+  const frameID = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   function postToNative(payload) {
     try {
@@ -17,11 +80,39 @@
         window.webkit.messageHandlers &&
         window.webkit.messageHandlers.pointerLock
       ) {
-        window.webkit.messageHandlers.pointerLock.postMessage(payload);
+        window.webkit.messageHandlers.pointerLock.postMessage({ ...payload, frameID });
       }
     } catch (_) {
       // Ignore if native message handler is unavailable
     }
+  }
+
+  function isTextInputElement(el) {
+    if (!el || el.nodeType !== 1) {
+      return false;
+    }
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA' || tag === 'SELECT') {
+      return true;
+    }
+    if (tag === 'INPUT') {
+      const type = (el.type || 'text').toLowerCase();
+      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'file', 'image'].includes(type);
+    }
+    return Boolean(el.isContentEditable);
+  }
+
+  function isTextInputFocused() {
+    return isTextInputElement(document.activeElement);
+  }
+
+  function notifyFrameFocused(force, interacted = false) {
+    const now = Date.now();
+    if (!force && now - lastFocusedFramePostTime < 250) {
+      return;
+    }
+    lastFocusedFramePostTime = now;
+    postToNative({ action: 'focusFrame', textInputFocused: isTextInputFocused(), interacted });
   }
 
   function findBestCanvas() {
@@ -50,7 +141,6 @@
   }
 
   function getDispatchTarget(center) {
-    // If a specific element (like a <canvas>) requested lock, dispatch on it so events bubble to body/document/window.
     if (
       lockedElement &&
       lockedElement.isConnected &&
@@ -60,8 +150,6 @@
       return lockedElement;
     }
 
-    // When body/documentElement is locked (common in FPS & Emscripten/SDL2 ports), prefer the canvas or center element
-    // so both canvas-level and document/window-level mousedown/mousemove listeners fire cleanly.
     const bestCanvas = findBestCanvas();
     if (bestCanvas && bestCanvas.isConnected) {
       return bestCanvas;
@@ -78,6 +166,24 @@
       return lockedElement;
     }
     return document.body || document.documentElement || document;
+  }
+
+  function getKeyboardTarget() {
+    const active = document.activeElement;
+    if (active && active.isConnected && active !== document.body && active !== document.documentElement) {
+      return active;
+    }
+    return getDispatchTarget(getViewportCenter());
+  }
+
+  function getButtonTarget(center) {
+    if (isManuallyLocked && typeof document.elementFromPoint === 'function') {
+      const hit = document.elementFromPoint(center.x, center.y);
+      if (hit && hit.isConnected && hit !== document.body && hit !== document.documentElement) {
+        return hit;
+      }
+    }
+    return getDispatchTarget(center);
   }
 
   function markSynthetic(evt) {
@@ -125,7 +231,220 @@
     });
   }
 
-  // Polyfill Element.prototype.requestPointerLock / webkitRequestPointerLock
+  function attachKeyboardProperties(evt, key, code, keyCode, charCode, location) {
+    return attachEventProps(evt, {
+      key: { value: key, enumerable: true, configurable: true },
+      code: { value: code, enumerable: true, configurable: true },
+      keyCode: { value: keyCode, enumerable: true, configurable: true },
+      which: { value: keyCode, enumerable: true, configurable: true },
+      charCode: { value: charCode, enumerable: true, configurable: true },
+      location: { value: location, enumerable: true, configurable: true }
+    });
+  }
+
+  // Track which frame (main frame or iframe) has user focus or hosts a WebGL canvas
+  window.addEventListener('pointerdown', () => notifyFrameFocused(true, true), true);
+  window.addEventListener('mousedown', () => notifyFrameFocused(false, true), true);
+  window.addEventListener('touchstart', () => notifyFrameFocused(false, true), true);
+  window.addEventListener('focus', () => notifyFrameFocused(false), true);
+
+  document.addEventListener(
+    'focusin',
+    (event) => {
+      notifyFrameFocused(true);
+      postToNative({
+        action: 'textInput',
+        focused: isTextInputElement(event.target)
+      });
+    },
+    true
+  );
+
+  document.addEventListener(
+    'focusout',
+    () => {
+      setTimeout(() => {
+        if (!document.hasFocus()) {
+          return;
+        }
+        postToNative({
+          action: 'textInput',
+          focused: isTextInputFocused()
+        });
+      }, 0);
+    },
+    true
+  );
+
+  // Detect embedded game canvases automatically so keyboard input targets game iframes before first click
+  function announceIfGameCanvasPresent() {
+    const canvas = findBestCanvas();
+    if (!canvas) {
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width >= 200 && rect.height >= 150) {
+      postToNative({ action: 'canvasFrame', textInputFocused: isTextInputFocused() });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      setTimeout(announceIfGameCanvasPresent, 600);
+      setTimeout(announceIfGameCanvasPresent, 2200);
+    });
+  } else {
+    setTimeout(announceIfGameCanvasPresent, 600);
+  }
+
+  // =========================================================================
+  // Virtual Gamepad API (PS2 / Standard Controller Emulation via Keyboard+Mouse)
+  // =========================================================================
+
+  const pressedKeyCodes = new Set();
+  const pressedMouseButtons = new Set();
+  let rightStickX = 0;
+  let rightStickY = 0;
+  let rightStickDecayScheduled = false;
+
+  const virtualButtons = Array.from({ length: 17 }, () => ({
+    pressed: false,
+    touched: false,
+    value: 0
+  }));
+
+  const virtualGamepad = {
+    id: 'MouseLock Virtual Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)',
+    index: 0,
+    connected: false,
+    mapping: 'standard',
+    axes: [0, 0, 0, 0],
+    buttons: virtualButtons,
+    timestamp: performance.now(),
+    vibrationActuator: null,
+    hapticActuators: []
+  };
+
+  function setVirtualButton(index, pressed) {
+    const btn = virtualButtons[index];
+    if (!btn) {
+      return;
+    }
+    btn.pressed = Boolean(pressed);
+    btn.touched = Boolean(pressed);
+    btn.value = pressed ? 1 : 0;
+  }
+
+  function refreshVirtualGamepadState() {
+    if (!virtualGamepadEnabled) {
+      return;
+    }
+
+    const leftX = (pressedKeyCodes.has('KeyD') ? 1 : 0) - (pressedKeyCodes.has('KeyA') ? 1 : 0);
+    const leftY = (pressedKeyCodes.has('KeyS') ? 1 : 0) - (pressedKeyCodes.has('KeyW') ? 1 : 0);
+
+    virtualGamepad.axes[0] = leftX;
+    virtualGamepad.axes[1] = leftY;
+    virtualGamepad.axes[2] = Math.max(-1, Math.min(1, rightStickX));
+    virtualGamepad.axes[3] = Math.max(-1, Math.min(1, rightStickY));
+
+    // Standard / PlayStation DualShock mapping (matches PS2 / reVC / retro web ports)
+    setVirtualButton(0, pressedKeyCodes.has('ShiftLeft') || pressedKeyCodes.has('ShiftRight')); // Cross (X) / A - Sprint / Accelerate
+    setVirtualButton(1, pressedMouseButtons.has(0) || pressedKeyCodes.has('ControlLeft'));      // Circle (O) / B - Fire / Attack
+    setVirtualButton(2, pressedKeyCodes.has('Space'));                                          // Square / X - Jump / Handbrake
+    setVirtualButton(3, pressedKeyCodes.has('KeyE') || pressedKeyCodes.has('KeyF'));            // Triangle / Y - Enter / Exit Car
+    setVirtualButton(4, pressedKeyCodes.has('KeyQ'));                                           // L1 - Prev Weapon / Look Left
+    setVirtualButton(5, pressedKeyCodes.has('KeyR') || pressedKeyCodes.has('Tab'));             // R1 - Next Weapon / Reload
+    setVirtualButton(6, pressedMouseButtons.has(2));                                            // L2 - Aim / Target Lock
+    setVirtualButton(7, pressedMouseButtons.has(0));                                            // R2 - Fire / Gas
+    setVirtualButton(8, pressedKeyCodes.has('KeyV') || pressedKeyCodes.has('Backspace'));       // Select - Change Camera
+    setVirtualButton(9, pressedKeyCodes.has('Enter') || pressedKeyCodes.has('NumpadEnter'));    // Start - Pause
+    setVirtualButton(10, pressedKeyCodes.has('KeyC') || pressedKeyCodes.has('CapsLock'));       // L3 - Crouch / Horn
+    setVirtualButton(11, pressedMouseButtons.has(1) || pressedKeyCodes.has('KeyB'));            // R3 - Look Behind
+    setVirtualButton(12, pressedKeyCodes.has('ArrowUp'));                                       // D-Pad Up
+    setVirtualButton(13, pressedKeyCodes.has('ArrowDown'));                                     // D-Pad Down
+    setVirtualButton(14, pressedKeyCodes.has('ArrowLeft'));                                     // D-Pad Left
+    setVirtualButton(15, pressedKeyCodes.has('ArrowRight'));                                    // D-Pad Right
+    setVirtualButton(16, false);
+
+    virtualGamepad.timestamp = performance.now();
+  }
+
+  function scheduleRightStickDecay() {
+    if (rightStickDecayScheduled) {
+      return;
+    }
+    rightStickDecayScheduled = true;
+    requestAnimationFrame(() => {
+      rightStickDecayScheduled = false;
+      rightStickX *= 0.35;
+      rightStickY *= 0.35;
+      if (Math.abs(rightStickX) < 0.02) {
+        rightStickX = 0;
+      }
+      if (Math.abs(rightStickY) < 0.02) {
+        rightStickY = 0;
+      }
+      refreshVirtualGamepadState();
+      if (rightStickX !== 0 || rightStickY !== 0) {
+        scheduleRightStickDecay();
+      }
+    });
+  }
+
+  function dispatchGamepadConnectionEvent(connected) {
+    try {
+      const eventName = connected ? 'gamepadconnected' : 'gamepaddisconnected';
+      const evt = typeof GamepadEvent !== 'undefined'
+        ? new GamepadEvent(eventName, { gamepad: virtualGamepad })
+        : Object.assign(new Event(eventName), { gamepad: virtualGamepad });
+      window.dispatchEvent(evt);
+    } catch (_) {
+      try {
+        const fallback = new Event(connected ? 'gamepadconnected' : 'gamepaddisconnected');
+        Object.defineProperty(fallback, 'gamepad', { value: virtualGamepad, enumerable: true });
+        window.dispatchEvent(fallback);
+      } catch (__) {}
+    }
+  }
+
+  const originalGetGamepads =
+    navigator.getGamepads ? navigator.getGamepads.bind(navigator) : null;
+
+  function patchedGetGamepads() {
+    const nativeList = originalGetGamepads ? Array.from(originalGetGamepads()) : [];
+    if (!virtualGamepadEnabled) {
+      return nativeList;
+    }
+    refreshVirtualGamepadState();
+    const result = [virtualGamepad];
+    for (let i = 0; i < nativeList.length; i++) {
+      if (nativeList[i]) {
+        result.push(nativeList[i]);
+      }
+    }
+    while (result.length < 4) {
+      result.push(null);
+    }
+    return result;
+  }
+
+  try {
+    Object.defineProperty(Navigator.prototype, 'getGamepads', {
+      value: patchedGetGamepads,
+      writable: true,
+      configurable: true
+    });
+  } catch (_) {
+    try {
+      navigator.getGamepads = patchedGetGamepads;
+    } catch (__) {}
+  }
+
+  // =========================================================================
+  // Pointer Lock Polyfill
+  // =========================================================================
+
   function requestPointerLockPolyfill(_options) {
     requestedElement = this;
     postToNative({ action: 'lock' });
@@ -148,7 +467,6 @@
     Element.prototype.webkitRequestPointerLock = requestPointerLockPolyfill;
   }
 
-  // Polyfill Document.prototype.exitPointerLock / webkitExitPointerLock
   function exitPointerLockPolyfill() {
     postToNative({ action: 'unlock' });
   }
@@ -169,7 +487,6 @@
     Document.prototype.webkitExitPointerLock = exitPointerLockPolyfill;
   }
 
-  // Define pointerLockElement / webkitPointerLockElement getters
   const pointerLockElementDescriptor = {
     get: function () {
       if (!isLocked) {
@@ -189,7 +506,6 @@
     Object.defineProperty(Document.prototype, 'webkitPointerLockElement', pointerLockElementDescriptor);
   } catch (_) {}
 
-  // Support document.onpointerlockchange / document.onwebkitpointerlockchange property assignment
   function installEventHandlerProperty(propName, eventName) {
     const listenerMap = new WeakMap();
     try {
@@ -222,10 +538,8 @@
     installEventHandlerProperty('onwebkitpointerlockchange', 'webkitpointerlockchange');
   }
 
-  // Block rogue native WebKit mouse/pointer/touch events while Pointer Lock is active (and not peeking via Shift+Ctrl).
-  // On iOS/iPadOS (especially with AssistiveTouch or single left-click), WebKit can otherwise leak a native
-  // touch/mousemove at the OS pointer coordinates, causing instant camera sky-snaps and broken/double left clicks.
-  const BLOCKED_NATIVE_EVENTS = [
+  // Block rogue native WebKit mouse/pointer/touch events while Pointer Lock is active (and not peeking via Shift+Ctrl)
+  const BLOCKED_NATIVE_POINTER_EVENTS = [
     'mousemove',
     'mousedown',
     'mouseup',
@@ -245,7 +559,7 @@
     'selectstart'
   ];
 
-  function blockNativeInputWhileLocked(event) {
+  function blockNativePointerWhileLocked(event) {
     if (!isLocked || isCursorPeek) {
       return;
     }
@@ -256,8 +570,47 @@
     event.stopImmediatePropagation();
   }
 
-  for (const eventName of BLOCKED_NATIVE_EVENTS) {
-    window.addEventListener(eventName, blockNativeInputWhileLocked, {
+  for (const eventName of BLOCKED_NATIVE_POINTER_EVENTS) {
+    window.addEventListener(eventName, blockNativePointerWhileLocked, {
+      capture: true,
+      passive: false
+    });
+  }
+
+  // Deduplicate native WebKit keyboard events when the native GCKeyboard bridge is actively forwarding keys
+  const KEYBOARD_EVENTS = ['keydown', 'keyup', 'keypress'];
+  const forwardedKeyCodes = new Set([
+    ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((letter) => `Key${letter}`),
+    ...'0123456789'.split('').flatMap((digit) => [`Digit${digit}`, `Numpad${digit}`]),
+    ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`),
+    'Enter', 'Escape', 'Backspace', 'Tab', 'Space', 'CapsLock',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End',
+    'PageUp', 'PageDown', 'Insert', 'Delete',
+    'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight',
+    'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+    'Semicolon', 'Quote', 'Backquote', 'Comma', 'Period', 'Slash',
+    'NumpadEnter', 'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal'
+  ]);
+  const keyboardTargets = new Map();
+  function deduplicateNativeKeyboard(event) {
+    if (!nativeKeyboardEnabled) {
+      return;
+    }
+    if (event.__mlgSynthetic || event.metaKey) {
+      return;
+    }
+    if (isTextInputFocused() || event.repeat || (event.shiftKey && event.ctrlKey)) {
+      return;
+    }
+    if (!forwardedKeyCodes.has(event.code)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  for (const eventName of KEYBOARD_EVENTS) {
+    window.addEventListener(eventName, deduplicateNativeKeyboard, {
       capture: true,
       passive: false
     });
@@ -307,8 +660,52 @@
     return Math.max(-240, Math.min(240, v));
   }
 
-  // Native-to-JS bridge exposed on window
+  // =========================================================================
+  // Native-to-JS Bridge
+  // =========================================================================
+
   window.__lockPlayBridge = {
+    setNativeKeyboardEnabled(enabled) {
+      const next = Boolean(enabled);
+      if (next !== nativeKeyboardEnabled) {
+        this.resetKeyboard();
+        nativeKeyboardEnabled = next;
+      }
+    },
+
+    resetKeyboard() {
+      for (const [code, entry] of keyboardTargets) {
+        this.key(entry.key, code, entry.keyCode, entry.location, false, false, false, false, false);
+      }
+      pressedKeyCodes.clear();
+      refreshVirtualGamepadState();
+    },
+
+    setVirtualGamepadEnabled(enabled) {
+      const next = Boolean(enabled);
+      if (virtualGamepadEnabled === next) {
+        return;
+      }
+      virtualGamepadEnabled = next;
+      virtualGamepad.connected = next;
+      if (!next) {
+        pressedKeyCodes.clear();
+        pressedMouseButtons.clear();
+        rightStickX = 0;
+        rightStickY = 0;
+        for (let i = 0; i < virtualButtons.length; i++) {
+          setVirtualButton(i, false);
+        }
+        virtualGamepad.axes[0] = 0;
+        virtualGamepad.axes[1] = 0;
+        virtualGamepad.axes[2] = 0;
+        virtualGamepad.axes[3] = 0;
+      } else {
+        refreshVirtualGamepadState();
+      }
+      dispatchGamepadConnectionEvent(next);
+    },
+
     setCursorHidden(hidden) {
       setCursorStyleHidden(Boolean(hidden));
     },
@@ -318,9 +715,10 @@
       setCursorStyleHidden(isLocked && !isCursorPeek);
     },
 
-    setLocked(locked) {
+    setLocked(locked, manual = false) {
       const nextLocked = Boolean(locked);
       isCursorPeek = false;
+      isManuallyLocked = nextLocked && Boolean(manual);
 
       if (nextLocked) {
         isLocked = true;
@@ -347,6 +745,7 @@
         isLocked = false;
         lockedElement = null;
         requestedElement = null;
+        pressedMouseButtons.clear();
         setCursorStyleHidden(false);
       }
 
@@ -354,6 +753,69 @@
         document.dispatchEvent(new Event('pointerlockchange', { bubbles: true }));
         document.dispatchEvent(new Event('webkitpointerlockchange', { bubbles: true }));
       } catch (_) {}
+    },
+
+    key(key, code, keyCode, location, isDown, shiftKey, ctrlKey, altKey, metaKey) {
+      if (isDown && isTextInputFocused()) {
+        return;
+      }
+
+      if (isDown) {
+        pressedKeyCodes.add(code);
+      } else {
+        pressedKeyCodes.delete(code);
+      }
+      if (virtualGamepadEnabled) {
+        refreshVirtualGamepadState();
+      }
+
+      if (!nativeKeyboardEnabled) {
+        return;
+      }
+
+      const previous = keyboardTargets.get(code);
+      const target = isDown
+        ? getKeyboardTarget()
+        : (previous && previous.target.isConnected ? previous.target : getKeyboardTarget());
+      if (isDown) {
+        keyboardTargets.set(code, { target, key, keyCode, location });
+      } else {
+        keyboardTargets.delete(code);
+      }
+
+      const eventInit = {
+        key: key,
+        code: code,
+        location: location || 0,
+        shiftKey: Boolean(shiftKey),
+        ctrlKey: Boolean(ctrlKey),
+        altKey: Boolean(altKey),
+        metaKey: Boolean(metaKey),
+        repeat: false,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window
+      };
+
+      const typeName = isDown ? 'keydown' : 'keyup';
+      try {
+        const keyEvt = new KeyboardEvent(typeName, eventInit);
+        markSynthetic(keyEvt);
+        attachKeyboardProperties(keyEvt, key, code, keyCode, 0, location || 0);
+        dispatchTo(target, keyEvt);
+      } catch (_) {}
+
+      // Also dispatch keypress for printable chars & Enter (needed by some legacy WASM/DOS ports)
+      if (isDown && (key.length === 1 || keyCode === 13)) {
+        const charCode = keyCode === 13 ? 13 : key.charCodeAt(0);
+        try {
+          const pressEvt = new KeyboardEvent('keypress', eventInit);
+          markSynthetic(pressEvt);
+          attachKeyboardProperties(pressEvt, key, code, charCode, charCode, location || 0);
+          dispatchTo(target, pressEvt);
+        } catch (_) {}
+      }
     },
 
     move(rawDx, rawDy, buttons) {
@@ -367,10 +829,16 @@
         return;
       }
 
+      if (virtualGamepadEnabled) {
+        rightStickX = Math.max(-1, Math.min(1, dx / 22));
+        rightStickY = Math.max(-1, Math.min(1, dy / 22));
+        refreshVirtualGamepadState();
+        scheduleRightStickDecay();
+      }
+
       const center = getViewportCenter();
       const target = getDispatchTarget(center);
       const mask = typeof buttons === 'number' ? buttons : 0;
-
       if (typeof PointerEvent !== 'undefined') {
         try {
           const pointerEvt = new PointerEvent('pointermove', {
@@ -395,7 +863,7 @@
           });
           markSynthetic(pointerEvt);
           attachMovementProperties(pointerEvt, dx, dy);
-          target.dispatchEvent(pointerEvt);
+          dispatchTo(target, pointerEvt);
         } catch (_) {}
       }
 
@@ -416,15 +884,24 @@
         });
         markSynthetic(mouseEvt);
         attachMovementProperties(mouseEvt, dx, dy);
-        target.dispatchEvent(mouseEvt);
+        dispatchTo(target, mouseEvt);
       } catch (_) {}
     },
 
     button(btn, isDown, buttons) {
       const center = getViewportCenter();
-      const target = getDispatchTarget(center);
+      const target = getButtonTarget(center);
       const buttonIndex = typeof btn === 'number' ? btn : 0;
       const mask = typeof buttons === 'number' ? buttons : 0;
+
+      if (isDown) {
+        pressedMouseButtons.add(buttonIndex);
+      } else {
+        pressedMouseButtons.delete(buttonIndex);
+      }
+      if (virtualGamepadEnabled) {
+        refreshVirtualGamepadState();
+      }
 
       if (isDown) {
         try {
@@ -467,7 +944,7 @@
           });
           markSynthetic(pointerEvt);
           attachButtonProperties(pointerEvt, buttonIndex);
-          target.dispatchEvent(pointerEvt);
+          dispatchTo(target, pointerEvt);
         } catch (_) {}
       }
 
@@ -475,17 +952,16 @@
         const mouseEvt = new MouseEvent(mouseTypeName, commonInit);
         markSynthetic(mouseEvt);
         attachButtonProperties(mouseEvt, buttonIndex);
-        target.dispatchEvent(mouseEvt);
+        dispatchTo(target, mouseEvt);
       } catch (_) {}
 
-      // Dispatch click on left button release (or auxclick on right/middle release)
       if (!isDown) {
         const releaseClickType = buttonIndex === 0 ? 'click' : 'auxclick';
         try {
           const clickEvt = new MouseEvent(releaseClickType, commonInit);
           markSynthetic(clickEvt);
           attachButtonProperties(clickEvt, buttonIndex);
-          target.dispatchEvent(clickEvt);
+          dispatchTo(target, clickEvt);
         } catch (_) {}
       }
     },
@@ -513,7 +989,7 @@
           view: window
         });
         markSynthetic(wheelEvt);
-        target.dispatchEvent(wheelEvt);
+        dispatchTo(target, wheelEvt);
       } catch (_) {}
     }
   };

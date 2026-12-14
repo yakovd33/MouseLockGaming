@@ -69,9 +69,13 @@ struct GameCardView: View {
             if let thumbnail {
                 switch thumbnail.style {
                 case .banner:
-                    Image(uiImage: thumbnail.image)
-                        .resizable()
-                        .scaledToFill()
+                    GeometryReader { geometry in
+                        Image(uiImage: thumbnail.image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                    }
                 case .favicon:
                     Image(uiImage: thumbnail.image)
                         .resizable()
@@ -138,7 +142,7 @@ struct GameCardView: View {
             }
             .padding(10)
         }
-        .aspectRatio(16.0 / 9.0, contentMode: .fill)
+        .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .clipped()
     }
 

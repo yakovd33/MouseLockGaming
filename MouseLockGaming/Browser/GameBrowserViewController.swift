@@ -15,6 +15,8 @@ final class GameBrowserViewController: UIViewController {
     /// True while the user holds Shift+Ctrl during Pointer Lock to temporarily reveal the cursor.
     private var isCursorTemporarilyRevealed = false
 
+    /// True while a text field in the page has focus; game key forwarding is paused so typing works.
+    private var isTextInputFocused = false
     /// Native pointer lock hides the OS cursor whenever locked AND not holding Shift+Ctrl.
     override var prefersPointerLocked: Bool {
         isPointerLocked && !isCursorTemporarilyRevealed
@@ -90,7 +92,7 @@ final class GameBrowserViewController: UIViewController {
     private let settings = AppSettings.shared
     private let bookmarkStore = BookmarkStore.shared
     private let mouseManager = MouseManager()
-    private let keyboardMonitor = KeyboardModifierMonitor()
+    private let keyboardManager = KeyboardManager()
     private let pointerLockBridge = PointerLockBridge()
     private var cancellables = Set<AnyCancellable>()
 
@@ -103,6 +105,10 @@ final class GameBrowserViewController: UIViewController {
     private var topBarTopConstraint: NSLayoutConstraint!
 
     private var isShowingHome = true
+
+    /// Playtime tracking for the currently open game page.
+    private var playSessionURL: String?
+    private var playSessionStart: Date?
     private var isFullscreenMode = false
     private var isTopBarCurrentlyHidden = false
     private var hasLoadedAnyPage = false
@@ -259,12 +265,25 @@ final class GameBrowserViewController: UIViewController {
             self.settings.connectedMouseName = name
         }
 
-        keyboardMonitor.onShiftControlChanged = { [weak self] isHeld in
+        keyboardManager.onShiftControlChanged = { [weak self] isHeld in
             self?.handleShiftControlHeldChanged(isHeld)
+        }
+
+        keyboardManager.onKeyEvent = { [weak self] event in
+            guard let self, !self.isShowingHome else { return }
+            // Key-ups always pass through so keys held in the game are released cleanly.
+            if event.isDown && (self.isTextInputFocused || self.topBar.urlField.isFirstResponder || self.presentedViewController != nil) { return }
+            self.pointerLockBridge.sendKeyEvent(event, in: self.webView)
+        }
+
+        keyboardManager.onConnectionChanged = { [weak self] connected in
+            self?.settings.isKeyboardConnected = connected
+            self?.applyKeyboardForwardingState()
         }
 
         settings.isMouseConnected = mouseManager.isMouseConnected
         settings.connectedMouseName = mouseManager.connectedMouseName
+        settings.isKeyboardConnected = keyboardManager.isKeyboardConnected
     }
 
     private func setupWebView() {
@@ -407,6 +426,12 @@ final class GameBrowserViewController: UIViewController {
             name: UIApplication.willResignActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleApplicationDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
     }
 
     private func bindSettings() {
@@ -450,11 +475,47 @@ final class GameBrowserViewController: UIViewController {
                 self?.refreshBookmarkState()
             }
             .store(in: &cancellables)
+
+        settings.$virtualGamepadMode
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applyVirtualGamepadState()
+            }
+            .store(in: &cancellables)
+
+        settings.$keyboardCompatibilityMode
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.keyboardManager.releaseAllPressedKeys()
+                DispatchQueue.main.async { [weak self] in
+                    self?.applyKeyboardForwardingState()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Input Mode Sync
+
+    /// Enables WebKit key de-duplication only while the hardware keyboard is actually forwarded.
+    private func applyKeyboardForwardingState() {
+        guard let webView else { return }
+        let enabled = settings.keyboardCompatibilityMode && keyboardManager.isKeyboardConnected && !isShowingHome
+        pointerLockBridge.setNativeKeyboardEnabled(enabled, in: webView)
+    }
+
+    private func applyVirtualGamepadState() {
+        guard let webView else { return }
+        pointerLockBridge.setVirtualGamepadEnabled(settings.virtualGamepadMode && !isShowingHome, in: webView)
     }
 
     // MARK: - Pointer Lock & Shift+Ctrl Cursor Reveal
 
-    private func setPointerLocked(_ locked: Bool, notifyWeb: Bool, showToast: Bool = true) {
+    private func setPointerLocked(_ locked: Bool, notifyWeb: Bool, showToast: Bool = true, manual: Bool = false) {
         if locked && isShowingHome {
             return
         }
@@ -464,7 +525,7 @@ final class GameBrowserViewController: UIViewController {
 
         if !locked {
             isCursorTemporarilyRevealed = false
-            keyboardMonitor.reset()
+            keyboardManager.reset()
         }
 
         // Update UIKit native pointer lock (hides OS cursor when locked) & edge gesture deferral
@@ -481,7 +542,7 @@ final class GameBrowserViewController: UIViewController {
 
         // Sync lock state & CSS cursor hiding back to JS
         if notifyWeb {
-            pointerLockBridge.notifyLockState(locked, in: webView)
+            pointerLockBridge.notifyLockState(locked, manual: manual, in: webView)
         } else {
             pointerLockBridge.setCursorHidden(lockCaptured, in: webView)
         }
@@ -559,10 +620,36 @@ final class GameBrowserViewController: UIViewController {
 
     @objc private func handleApplicationWillResignActive() {
         isCursorTemporarilyRevealed = false
-        keyboardMonitor.reset()
+        keyboardManager.reset()
+        endPlaySession()
         if isPointerLocked {
             setPointerLocked(false, notifyWeb: true, showToast: false)
         }
+    }
+
+    @objc private func handleApplicationDidBecomeActive() {
+        if !isShowingHome, let url = webView.url?.absoluteString {
+            beginPlaySession(urlString: url, countsAsLaunch: false)
+        }
+    }
+
+    // MARK: - Play Session Tracking
+
+    /// Starts timing playtime for the current page. Launch counting is skipped on resume.
+    private func beginPlaySession(urlString: String, countsAsLaunch: Bool = true) {
+        endPlaySession()
+        playSessionURL = urlString
+        playSessionStart = Date()
+        if countsAsLaunch {
+            PlayStatsStore.shared.recordLaunch(urlString: urlString)
+        }
+    }
+
+    private func endPlaySession() {
+        guard let urlString = playSessionURL, let start = playSessionStart else { return }
+        PlayStatsStore.shared.recordPlaytime(urlString: urlString, seconds: Date().timeIntervalSince(start))
+        playSessionURL = nil
+        playSessionStart = nil
     }
 
     // MARK: - Navigation, Desktop Mode & Full Screen
@@ -577,6 +664,7 @@ final class GameBrowserViewController: UIViewController {
         isShowingHome = false
         isFullscreenMode = false
         hasLoadedAnyPage = true
+        beginPlaySession(urlString: url.absoluteString)
 
         homeHostingController?.view.isHidden = true
         webView.isHidden = false
@@ -598,9 +686,13 @@ final class GameBrowserViewController: UIViewController {
 
         isShowingHome = true
         isFullscreenMode = false
+        endPlaySession()
 
         topBar.urlField.resignFirstResponder()
         topBar.updateURLText("")
+        // Hiding the web view does not stop its audio, so unload the game document.
+        webView.stopLoading()
+        webView.loadHTMLString("", baseURL: nil)
         webView.isHidden = true
         homeHostingController?.view.isHidden = false
 
@@ -976,6 +1068,19 @@ extension GameBrowserViewController: PointerLockBridgeDelegate {
             self.setPointerLocked(false, notifyWeb: true, showToast: false)
         }
     }
+
+    func pointerLockBridgeDidFocusFrame(_ frame: WKFrameInfo) {
+        applyKeyboardForwardingState()
+        applyVirtualGamepadState()
+    }
+
+    func pointerLockBridgeDidChangeTextInputFocus(_ isFocused: Bool) {
+        isTextInputFocused = isFocused
+        // Release held game keys so they don't stay stuck when the user starts typing.
+        if isFocused {
+            keyboardManager.releaseAllPressedKeys()
+        }
+    }
 }
 
 // MARK: - BrowserTopBarDelegate
@@ -1021,7 +1126,7 @@ extension GameBrowserViewController: BrowserTopBarDelegate {
         } else {
             // Manual lock fallback targets main frame (JS polyfill selects largest canvas)
             pointerLockBridge.clearTargetFrame()
-            setPointerLocked(true, notifyWeb: true)
+            setPointerLocked(true, notifyWeb: true, manual: true)
         }
     }
 
@@ -1061,12 +1166,16 @@ extension GameBrowserViewController: WKNavigationDelegate {
         if isPointerLocked {
             setPointerLocked(false, notifyWeb: true, showToast: false)
         }
-        pointerLockBridge.clearTargetFrame()
+        pointerLockBridge.clearAllFrames()
+        isTextInputFocused = false
         refreshNavigationButtons()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         refreshNavigationButtons()
+        // Polyfill state is per-document, so re-apply input modes after every load.
+        applyKeyboardForwardingState()
+        applyVirtualGamepadState()
         if !isShowingHome {
             topBar.updateURLText(webView.url?.absoluteString ?? "")
             focusWebViewForKeyboardInput()

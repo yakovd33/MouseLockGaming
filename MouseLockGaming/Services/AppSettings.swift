@@ -11,6 +11,9 @@ final class AppSettings: ObservableObject {
         static let invertScroll = "mlg.invertScroll"
         static let requestDesktopSite = "mlg.requestDesktopSite"
         static let forceDesktopInput = "mlg.forceDesktopInput"
+        static let keyboardCompatibilityMode = "mlg.keyboardCompatibilityMode"
+        static let virtualGamepadMode = "mlg.virtualGamepadMode"
+        static let gtaEnterCarWithE = "mlg.gtaEnterCarWithE"
     }
 
     static let shared = AppSettings()
@@ -55,9 +58,32 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    /// Runtime-only status updated by MouseManager.
+    /// Forwards hardware keys as synthetic web events when a game cannot use WebKit's native input.
+    @Published var keyboardCompatibilityMode: Bool {
+        didSet {
+            defaults.set(keyboardCompatibilityMode, forKey: Keys.keyboardCompatibilityMode)
+        }
+    }
+
+    /// Emulates a standard PS2/Xbox Web Gamepad (navigator.getGamepads) from keyboard + mouse.
+    /// Useful for console-port browser games expecting controller input (e.g., E = Triangle/Enter Car).
+    @Published var virtualGamepadMode: Bool {
+        didSet {
+            defaults.set(virtualGamepadMode, forKey: Keys.virtualGamepadMode)
+        }
+    }
+
+    /// Maps the E key to also trigger F (Enter/Exit Vehicle in PC GTA: Vice City / reVC).
+    @Published var gtaEnterCarWithE: Bool {
+        didSet {
+            defaults.set(gtaEnterCarWithE, forKey: Keys.gtaEnterCarWithE)
+        }
+    }
+
+    /// Runtime-only status updated by MouseManager and KeyboardManager.
     @Published var isMouseConnected: Bool = false
     @Published var connectedMouseName: String?
+    @Published var isKeyboardConnected: Bool = false
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -83,6 +109,15 @@ final class AppSettings: ObservableObject {
         } else {
             self.forceDesktopInput = true
         }
+
+        self.virtualGamepadMode = defaults.bool(forKey: Keys.virtualGamepadMode)
+        self.keyboardCompatibilityMode = defaults.bool(forKey: Keys.keyboardCompatibilityMode)
+
+        if defaults.object(forKey: Keys.gtaEnterCarWithE) != nil {
+            self.gtaEnterCarWithE = defaults.bool(forKey: Keys.gtaEnterCarWithE)
+        } else {
+            self.gtaEnterCarWithE = true
+        }
     }
 
     func resetDefaults() {
@@ -91,5 +126,8 @@ final class AppSettings: ObservableObject {
         invertScroll = false
         requestDesktopSite = true
         forceDesktopInput = true
+        keyboardCompatibilityMode = false
+        virtualGamepadMode = false
+        gtaEnterCarWithE = true
     }
 }

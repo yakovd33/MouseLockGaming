@@ -8,7 +8,8 @@ struct HomeView: View {
     let onOpenSettings: () -> Void
 
     @State private var isShowingAddBookmark = false
-
+    @State private var searchText = ""
+    @ObservedObject private var playStatsStore = PlayStatsStore.shared
     private let gridColumns: [GridItem] = [
         GridItem(.adaptive(minimum: 220, maximum: 340), spacing: 16, alignment: .top)
     ]
@@ -24,6 +25,17 @@ struct HomeView: View {
                         controlsTipStrip
                     }
 
+                    searchField
+
+                    if isSearching {
+                        searchResultsSection
+                    } else {
+                        if !playStatsStore.stats.isEmpty {
+                            statsStrip
+                            recentlyPlayedSection
+                        }
+                    }
+
                     customURLsTopSliderSection
 
                     sectionBlock(
@@ -36,6 +48,23 @@ struct HomeView: View {
                             ForEach(GameItem.featuredGames) { item in
                                 GameCardView(item: item) {
                                     onSelectGame(item)
+                                }
+                            }
+                        }
+                    }
+
+                    ForEach(GameItem.genreCategories) { category in
+                        sectionBlock(
+                            title: category.title,
+                            subtitle: category.subtitle,
+                            icon: category.symbolName,
+                            iconColor: Color(hex: category.accentHex)
+                        ) {
+                            LazyVGrid(columns: gridColumns, spacing: 16) {
+                                ForEach(category.games) { item in
+                                    GameCardView(item: item) {
+                                        onSelectGame(item)
+                                    }
                                 }
                             }
                         }
@@ -208,6 +237,157 @@ struct HomeView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Search
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Every game the home screen knows about, including custom bookmarks.
+    private var catalog: [GameItem] {
+        bookmarkStore.bookmarks
+            + GameItem.featuredGames
+            + GameItem.genreCategories.flatMap(\.games)
+            + GameItem.classicBrowserPorts
+            + GameItem.browserPortDirectories
+            + GameItem.gamingPortals
+    }
+
+    /// Matches title, tag/genre (subtitle) and host, case-insensitively.
+    private var searchMatches: [GameItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return [] }
+        return catalog.filter { item in
+            [item.title, item.subtitle, item.hostDisplay].contains { $0.lowercased().contains(query) }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.5))
+
+            TextField("Search games, tags or URLs", text: $searchText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .foregroundStyle(.white)
+
+            if isSearching {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(Color.white.opacity(0.5))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var searchResultsSection: some View {
+        sectionBlock(
+            title: "Search Results",
+            subtitle: "\(searchMatches.count) match\(searchMatches.count == 1 ? "" : "es")",
+            icon: "magnifyingglass",
+            iconColor: Color(hex: "818CF8")
+        ) {
+            if searchMatches.isEmpty {
+                Text("No games match \"\(searchText)\".")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.6))
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 16) {
+                    ForEach(searchMatches) { item in
+                        GameCardView(item: item) {
+                            onSelectGame(item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Stats & Recently Played
+
+    private var statsStrip: some View {
+        HStack(spacing: 12) {
+            statTile(value: "\(playStatsStore.stats.count)", label: "Games played", icon: "gamecontroller.fill")
+            statTile(value: "\(playStatsStore.totalLaunches)", label: "Sessions", icon: "play.fill")
+            statTile(
+                value: PlayStatsStore.formatDuration(playStatsStore.totalPlaySeconds),
+                label: "Total playtime",
+                icon: "clock.fill"
+            )
+        }
+    }
+
+    private func statTile(value: String, label: String, icon: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(Color(hex: "38BDF8"))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(value)
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity)
+        .background(Color.white.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    /// Most recently opened games, resolved to catalog entries where possible.
+    private var recentlyPlayedItems: [GameItem] {
+        var catalogByKey: [String: GameItem] = [:]
+        for item in catalog {
+            let key = BookmarkStore.canonicalKey(for: item.urlString)
+            if catalogByKey[key] == nil {
+                catalogByKey[key] = item
+            }
+        }
+        return playStatsStore.recentlyPlayedKeys.prefix(8).map { key in
+            catalogByKey[key] ?? GameItem(
+                title: URL(string: key)?.host?.replacingOccurrences(of: "www.", with: "") ?? key,
+                urlString: key,
+                subtitle: "Recently played"
+            )
+        }
+    }
+
+    private var recentlyPlayedSection: some View {
+        sectionBlock(
+            title: "Recently Played",
+            subtitle: "Jump back in where you left off",
+            icon: "clock.arrow.circlepath",
+            iconColor: Color(hex: "F472B6")
+        ) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(recentlyPlayedItems) { item in
+                        GameCardView(item: item) {
+                            onSelectGame(item)
+                        }
+                        .frame(width: 256)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
     }
 
     // MARK: - Sections

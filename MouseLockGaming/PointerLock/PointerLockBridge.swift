@@ -4,10 +4,12 @@ import WebKit
 protocol PointerLockBridgeDelegate: AnyObject {
     func pointerLockBridgeDidRequestLock(from frame: WKFrameInfo)
     func pointerLockBridgeDidRequestUnlock(from frame: WKFrameInfo)
+    func pointerLockBridgeDidFocusFrame(_ frame: WKFrameInfo)
+    func pointerLockBridgeDidChangeTextInputFocus(_ isFocused: Bool)
 }
 
 /// Manages WKUserScript injection (Pointer Lock polyfill + desktop input spoofing)
-/// and bidirectional JS <-> Swift communication without retaining WKUserContentController cycles.
+/// and bidirectional JS <-> Swift communication for mouse, hardware keyboard, and virtual gamepad.
 final class PointerLockBridge: NSObject, WKScriptMessageHandler {
 
     nonisolated static let messageHandlerName = "pointerLock"
@@ -17,8 +19,17 @@ final class PointerLockBridge: NSObject, WKScriptMessageHandler {
 
     weak var delegate: PointerLockBridgeDelegate?
 
-    /// The frame that requested Pointer Lock (supports WebGL games embedded inside iframes).
-    private var targetFrame: WKFrameInfo?
+    /// The frame that currently owns Pointer Lock (supports WebGL games embedded inside iframes).
+    private var lockedFrame: WKFrameInfo?
+
+    /// The most recently focused/interacted frame (or frame hosting a game canvas) so hardware
+    /// keyboard events reach embedded game iframes even before Pointer Lock engages.
+    private var activeFrame: WKFrameInfo?
+    private var activeFrameID: String?
+    private var lockedFrameID: String?
+    private var hasFrameInteraction = false
+
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
     // MARK: - User Scripts
 
@@ -126,58 +137,121 @@ final class PointerLockBridge: NSObject, WKScriptMessageHandler {
     ) {
         guard message.name == Self.messageHandlerName else { return }
         guard let body = message.body as? [String: Any],
-              let action = body["action"] as? String else {
+              let action = body["action"] as? String,
+              let frameID = body["frameID"] as? String else {
             return
         }
 
         switch action {
         case "lock":
-            targetFrame = message.frameInfo
+            updateActiveFrame(message.frameInfo, id: frameID, in: message.webView)
+            lockedFrame = message.frameInfo
+            lockedFrameID = frameID
+            delegate?.pointerLockBridgeDidFocusFrame(message.frameInfo)
             delegate?.pointerLockBridgeDidRequestLock(from: message.frameInfo)
         case "unlock":
             delegate?.pointerLockBridgeDidRequestUnlock(from: message.frameInfo)
+        case "focusFrame", "canvasFrame":
+            if let lockedFrameID, lockedFrameID != frameID { return }
+            if action == "canvasFrame", hasFrameInteraction, activeFrameID != frameID { return }
+            if (body["interacted"] as? Bool) == true {
+                hasFrameInteraction = true
+            }
+            updateActiveFrame(message.frameInfo, id: frameID, in: message.webView)
+            delegate?.pointerLockBridgeDidChangeTextInputFocus((body["textInputFocused"] as? Bool) ?? false)
+            delegate?.pointerLockBridgeDidFocusFrame(message.frameInfo)
+        case "textInput":
+            guard frameID == (lockedFrameID ?? activeFrameID) else { return }
+            let isFocused = (body["focused"] as? Bool) ?? false
+            delegate?.pointerLockBridgeDidChangeTextInputFocus(isFocused)
         default:
             break
         }
     }
 
-    // MARK: - Swift -> JS Forwarding
+    // MARK: - Frame Tracking
+
+    private func updateActiveFrame(_ frame: WKFrameInfo, id: String, in webView: WKWebView?) {
+        if activeFrameID != id, lockedFrame == nil, let webView {
+            let script = "if (window.__lockPlayBridge) { window.__lockPlayBridge.resetKeyboard(); window.__lockPlayBridge.setNativeKeyboardEnabled(false); }"
+            if let activeFrame {
+                webView.evaluateJavaScript(script, in: activeFrame, in: .page) { result in
+                    if case .failure(let error) = result {
+                        NSLog("MouseLock: could not reset the previous keyboard frame: %@", error.localizedDescription)
+                    }
+                }
+            } else {
+                webView.evaluateJavaScript(script) { _, error in
+                    if let error {
+                        NSLog("MouseLock: could not reset the previous keyboard frame: %@", error.localizedDescription)
+                    }
+                }
+            }
+        }
+        activeFrame = frame
+        activeFrameID = id
+    }
 
     func clearTargetFrame() {
-        targetFrame = nil
+        lockedFrame = nil
+        lockedFrameID = nil
+    }
+
+    func clearAllFrames() {
+        lockedFrame = nil
+        activeFrame = nil
+        lockedFrameID = nil
+        activeFrameID = nil
+        hasFrameInteraction = false
     }
 
     func setTargetFrame(_ frame: WKFrameInfo?) {
-        targetFrame = frame
+        lockedFrame = frame
+        if let frame {
+            activeFrame = frame
+        }
     }
 
-    func notifyLockState(_ locked: Bool, in webView: WKWebView) {
-        let js = "window.__lockPlayBridge && window.__lockPlayBridge.setLocked(\(locked ? "true" : "false"));"
-        evaluate(js, in: webView)
+    // MARK: - Swift -> JS Forwarding
+
+    func notifyLockState(_ locked: Bool, manual: Bool = false, in webView: WKWebView) {
+        let js = "window.__lockPlayBridge && window.__lockPlayBridge.setLocked(\(locked ? "true" : "false"),\(manual ? "true" : "false"));"
+        evaluateInPreferredFrame(js, in: webView)
         setCursorHidden(locked, in: webView)
         if !locked {
-            targetFrame = nil
+            lockedFrame = nil
+            lockedFrameID = nil
         }
     }
 
     func setCursorHidden(_ hidden: Bool, in webView: WKWebView) {
         let js = "window.__lockPlayBridge && window.__lockPlayBridge.setCursorHidden(\(hidden ? "true" : "false"));"
-        // Apply to both main frame and locked iframe (if any) so no cursor leaks around iframes.
-        webView.evaluateJavaScript(js, completionHandler: nil)
-        if let frame = targetFrame, !frame.isMainFrame {
-            webView.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
-        }
+        evaluateInMainAndActiveFrames(js, in: webView)
     }
 
     func setCursorPeek(_ peeking: Bool, in webView: WKWebView) {
         let js = "window.__lockPlayBridge && window.__lockPlayBridge.setCursorPeek(\(peeking ? "true" : "false"));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
-        if let frame = targetFrame, !frame.isMainFrame {
-            webView.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
-        }
+        evaluateInMainAndActiveFrames(js, in: webView)
     }
 
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    func setNativeKeyboardEnabled(_ enabled: Bool, in webView: WKWebView) {
+        let js = "window.__lockPlayBridge && window.__lockPlayBridge.setNativeKeyboardEnabled(\(enabled ? "true" : "false"));"
+        evaluateInPreferredFrame(js, in: webView)
+    }
+
+    func setVirtualGamepadEnabled(_ enabled: Bool, in webView: WKWebView) {
+        let js = "window.__lockPlayBridge && window.__lockPlayBridge.setVirtualGamepadEnabled(\(enabled ? "true" : "false"));"
+        evaluateInMainAndActiveFrames(js, in: webView)
+    }
+
+    func sendKeyEvent(_ event: HardwareKeyEvent, in webView: WKWebView) {
+        let escapedKey = Self.jsStringLiteral(event.key)
+        let escapedCode = Self.jsStringLiteral(event.code)
+        let js = """
+        window.__lockPlayBridge && window.__lockPlayBridge.key(\(escapedKey),\(escapedCode),\(event.keyCode),\(event.location),\(event.isDown ? "true" : "false"),\(event.shiftKey ? "true" : "false"),\(event.ctrlKey ? "true" : "false"),\(event.altKey ? "true" : "false"),\(event.metaKey ? "true" : "false"));
+        """
+        evaluateInPreferredFrame(js, in: webView)
+    }
 
     func sendMouseMove(dx: Double, dy: Double, buttons: Int, in webView: WKWebView) {
         guard dx.isFinite && dy.isFinite else { return }
@@ -186,12 +260,12 @@ final class PointerLockBridge: NSObject, WKScriptMessageHandler {
             locale: Self.posixLocale,
             dx, dy, buttons
         )
-        evaluate(js, in: webView)
+        evaluateInPreferredFrame(js, in: webView)
     }
 
     func sendMouseButton(button: Int, isDown: Bool, buttons: Int, in webView: WKWebView) {
         let js = "window.__lockPlayBridge && window.__lockPlayBridge.button(\(button),\(isDown ? "true" : "false"),\(buttons));"
-        evaluate(js, in: webView)
+        evaluateInPreferredFrame(js, in: webView)
     }
 
     func sendMouseWheel(dx: Double, dy: Double, in webView: WKWebView) {
@@ -201,20 +275,39 @@ final class PointerLockBridge: NSObject, WKScriptMessageHandler {
             locale: Self.posixLocale,
             dx, dy
         )
-        evaluate(js, in: webView)
+        evaluateInPreferredFrame(js, in: webView)
     }
 
-    private func evaluate(_ script: String, in webView: WKWebView) {
-        if let frame = targetFrame {
+    // MARK: - Frame Evaluation Helpers
+
+    private func evaluateInPreferredFrame(_ script: String, in webView: WKWebView) {
+        if let frame = lockedFrame ?? activeFrame {
             webView.evaluateJavaScript(script, in: frame, in: .page) { [weak self, weak webView] result in
                 if case .failure = result {
-                    // Frame may have been navigated or removed; fall back to main frame.
-                    self?.targetFrame = nil
+                    if self?.lockedFrame === frame { self?.lockedFrame = nil }
+                    if self?.activeFrame === frame { self?.activeFrame = nil }
                     webView?.evaluateJavaScript(script, completionHandler: nil)
                 }
             }
         } else {
             webView.evaluateJavaScript(script, completionHandler: nil)
         }
+    }
+
+    private func evaluateInMainAndActiveFrames(_ script: String, in webView: WKWebView) {
+        webView.evaluateJavaScript(script, completionHandler: nil)
+        if let frame = lockedFrame ?? activeFrame, !frame.isMainFrame {
+            webView.evaluateJavaScript(script, in: frame, in: .page, completionHandler: nil)
+        }
+    }
+
+    private static func jsStringLiteral(_ value: String) -> String {
+        var escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        escaped = "\"\(escaped)\""
+        return escaped
     }
 }
