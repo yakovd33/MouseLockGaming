@@ -15,6 +15,9 @@ final class MouseManager: NSObject {
         var invertScroll: Bool = false
         var pendingDX: Double = 0
         var pendingDY: Double = 0
+        var cameraX: Double = 0
+        var cameraY: Double = 0
+        var lastCameraFrame: CFTimeInterval = 0
         var pendingScrollX: Double = 0
         var pendingScrollY: Double = 0
         var buttonsMask: Int = 0
@@ -91,6 +94,18 @@ final class MouseManager: NSObject {
         }
     }
 
+    /// A held camera stick supplies pixels per second, even when no hardware mouse is connected.
+    func setCameraVelocity(x: Double, y: Double) {
+        stateLock.withLock { state in
+            guard state.isActive else { return }
+            if state.cameraX == 0 && state.cameraY == 0 {
+                state.lastCameraFrame = CACurrentMediaTime()
+            }
+            state.cameraX = x
+            state.cameraY = y
+        }
+    }
+
     func setActive(_ active: Bool) {
         let now = CACurrentMediaTime()
         let liveHardwareMask = active ? currentHardwareButtonsMask() : 0
@@ -106,6 +121,8 @@ final class MouseManager: NSObject {
                 state.buttonsMask = liveHardwareMask
                 return 0
             } else {
+                state.cameraX = 0
+                state.cameraY = 0
                 state.buttonsMask = 0
                 return previousMask
             }
@@ -146,15 +163,19 @@ final class MouseManager: NSObject {
         self.displayLink = link
     }
 
-    @objc private func handleDisplayLinkTick() {
+    @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
+        let frameTime = link.targetTimestamp
         let snapshot: (dx: Double, dy: Double, sx: Double, sy: Double, buttons: Int, active: Bool) =
             stateLock.withLock { state in
                 guard state.isActive else {
                     return (0, 0, 0, 0, 0, false)
                 }
+                // Cap long frames so resuming after a hitch never causes a camera jump.
+                let elapsed = min(max(0, frameTime - state.lastCameraFrame), 1.0 / 30)
+                state.lastCameraFrame = frameTime
                 let result = (
-                    Self.clamp(state.pendingDX, limit: self.maxScaledFrameDelta),
-                    Self.clamp(state.pendingDY, limit: self.maxScaledFrameDelta),
+                    Self.clamp(state.pendingDX + state.cameraX * elapsed, limit: self.maxScaledFrameDelta),
+                    Self.clamp(state.pendingDY + state.cameraY * elapsed, limit: self.maxScaledFrameDelta),
                     state.pendingScrollX,
                     state.pendingScrollY,
                     state.buttonsMask,

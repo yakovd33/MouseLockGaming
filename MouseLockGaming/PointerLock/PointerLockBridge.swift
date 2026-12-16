@@ -253,6 +253,32 @@ final class PointerLockBridge: NSObject, WKScriptMessageHandler {
         evaluateInPreferredFrame(js, in: webView)
     }
 
+    /// Sends an on-screen control key press, which is always forwarded regardless of keyboard compatibility mode.
+    func sendTouchKey(_ key: TouchKey, isDown: Bool, in webView: WKWebView) {
+        let js = "window.__lockPlayBridge && window.__lockPlayBridge.touchKey(\(Self.jsStringLiteral(key.key)),\(Self.jsStringLiteral(key.code)),\(key.keyCode),\(key.location),\(isDown ? "true" : "false"));"
+        evaluateInPreferredFrame(js, in: webView)
+    }
+
+    func sendTouchAxes(_ axis: StickAxis, x: Double, y: Double, in webView: WKWebView) {
+        guard x.isFinite && y.isFinite else { return }
+        let js = String(
+            format: "window.__lockPlayBridge && window.__lockPlayBridge.setTouchAxes(%d,%.4f,%.4f);",
+            locale: Self.posixLocale,
+            axis.rawValue, x, y
+        )
+        evaluateInPreferredFrame(js, in: webView)
+    }
+
+    func sendTouchLook(dx: Double, dy: Double, in webView: WKWebView) {
+        guard dx.isFinite && dy.isFinite else { return }
+        let js = String(
+            format: "window.__lockPlayBridge && window.__lockPlayBridge.touchLook(%.4f,%.4f);",
+            locale: Self.posixLocale,
+            dx, dy
+        )
+        evaluateInPreferredFrame(js, in: webView)
+    }
+
     func sendMouseMove(dx: Double, dy: Double, buttons: Int, in webView: WKWebView) {
         guard dx.isFinite && dy.isFinite else { return }
         let js = String(

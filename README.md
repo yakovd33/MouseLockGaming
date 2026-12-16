@@ -26,6 +26,14 @@ Apple's WebKit on iOS and iPadOS does **not** implement the W3C Pointer Lock API
 
 ## Key Features
 
+### Scrolling, search and game controls
+
+- Mouse-wheel scrolling eases to a stop in the catalog, settings and unlocked pages. Touch and trackpad scrolling stay native. Reduce Motion disables the extra animation. A locked game receives wheel input directly.
+- Tap the engine name in either search bar to change providers. Home filters the catalog as you type. Press Search or tap the arrow to submit a query or open a URL.
+- Tap the gamepad in the toolbar or beside the full-screen exit button to change layouts, remap buttons or adjust the joysticks. With the mouse locked, hold **Shift + Ctrl** to reach the button with the cursor. Choosing a layout turns on the controls. Enable **Remember Layout for This Site** to keep a separate choice for that host.
+- Choose **Move & Look** in the layout grid for a blue movement stick and an amber camera stick. Hold the camera stick off-center to keep turning. Mouse output locks automatically on first deflection. For controller games, choose **Gamepad Right Stick** under Look Output. **Dual Stick** keeps its original keyboard controls (WASD and arrow keys).
+- On narrow screens, the **More** menu holds browser actions including Lock Mouse, Full Screen and Settings.
+
 ### Native Pointer Lock & Precision Mouse Engine
 - **True Hardware Mouse Capture (`GCMouse`)**: Captures raw relative `deltaX` / `deltaY` (with automatic Y-axis negation for WebKit), left/right/middle buttons with web `buttons` bitmask (`1`, `2`, `4`), and scroll wheel deltas.
 - **High-Polling-Rate Batching (`CADisplayLink`)**: Accumulates 500Hz–1000Hz gaming mouse packets lock-free (`OSAllocatedUnfairLock`) and flushes once per display refresh frame (up to **120Hz ProMotion**) so WebKit never stalls.

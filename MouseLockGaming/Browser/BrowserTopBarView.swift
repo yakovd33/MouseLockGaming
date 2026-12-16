@@ -9,9 +9,11 @@ protocol BrowserTopBarDelegate: AnyObject {
     func topBarDidTapBookmark(_ topBar: BrowserTopBarView)
     func topBarDidTapPointerLockToggle(_ topBar: BrowserTopBarView)
     func topBarDidTapDesktopModeToggle(_ topBar: BrowserTopBarView)
+    func topBarDidTapTouchControls(_ topBar: BrowserTopBarView)
     func topBarDidTapFullscreen(_ topBar: BrowserTopBarView)
     func topBarDidTapSettings(_ topBar: BrowserTopBarView)
     func topBarDidEndEditingURL(_ topBar: BrowserTopBarView)
+    func topBar(_ topBar: BrowserTopBarView, didSelectSearchEngine engine: SearchEngine)
 }
 
 /// Sleek, collapsible dark gaming browser toolbar with navigation controls,
@@ -90,6 +92,12 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
         action: #selector(handleDesktopMode)
     )
 
+    private lazy var touchControlsButton = makeIconButton(
+        symbol: "gamecontroller",
+        accessibilityLabel: "Game Controls",
+        action: #selector(handleTouchControls)
+    )
+
     private lazy var fullscreenButton = makeIconButton(
         symbol: "arrow.up.left.and.arrow.down.right",
         accessibilityLabel: "Enter Full Screen",
@@ -149,28 +157,60 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
         return button
     }()
 
+    private lazy var searchEngineButton: UIButton = {
+        var config = UIButton.Configuration.plain()
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 9, bottom: 0, trailing: 8)
+        config.image = UIImage(systemName: "chevron.down", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .bold))
+        config.imagePlacement = .trailing
+        config.imagePadding = 5
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var result = attributes
+            result.font = .systemFont(ofSize: 13, weight: .semibold)
+            return result
+        }
+        config.baseForegroundColor = UIColor(red: 0.61, green: 0.74, blue: 1, alpha: 1)
+        let button = UIButton(configuration: config)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.showsMenuAsPrimaryAction = true
+        return button
+    }()
+
+    private lazy var endEditingButton = makeIconButton(
+        symbol: "keyboard.chevron.compact.down",
+        accessibilityLabel: "Dismiss Address Bar",
+        action: #selector(handleEndEditing)
+    )
+
+    private lazy var moreButton: UIButton = {
+        let button = makeIconButton(symbol: "ellipsis.circle", accessibilityLabel: "More Browser Actions", action: nil)
+        button.showsMenuAsPrimaryAction = true
+        return button
+    }()
+
+    private let urlContainer: UIView = {
+        let view = UIView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        view.layer.cornerRadius = 10
+        view.layer.borderWidth = 1
+        view.layer.borderColor = UIColor.white.withAlphaComponent(0.10).cgColor
+        return view
+    }()
+
     let urlField: UITextField = {
         let field = UITextField()
         field.translatesAutoresizingMaskIntoConstraints = false
-        field.backgroundColor = UIColor.white.withAlphaComponent(0.08)
         field.textColor = .white
         field.tintColor = UIColor(red: 0.45, green: 0.58, blue: 1.0, alpha: 1.0)
         field.font = .systemFont(ofSize: 14, weight: .medium)
-        field.attributedPlaceholder = NSAttributedString(
-            string: "Search or enter game URL",
-            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.42)]
-        )
-        field.layer.cornerRadius = 10
-        field.layer.borderWidth = 1
-        field.layer.borderColor = UIColor.white.withAlphaComponent(0.10).cgColor
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.spellCheckingType = .no
         field.keyboardType = .webSearch
         field.returnKeyType = .go
         field.clearButtonMode = .whileEditing
-        field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
-        field.leftViewMode = .always
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
@@ -200,7 +240,7 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
         super.traitCollectionDidChange(previousTraitCollection)
         if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
             updatePointerLockButton()
-            updateCompactVisibility()
+            updateAdaptiveButtonVisibility()
         }
     }
 
@@ -209,8 +249,12 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
     private func setupView() {
         backgroundColor = .clear
         urlField.delegate = self
+        updateSearchEngine(.google)
         urlField.rightView = bookmarkButton
         urlField.rightViewMode = .never
+
+        urlContainer.addSubview(urlField)
+        urlContainer.addSubview(searchEngineButton)
 
         addSubview(blurView)
         addSubview(tintOverlay)
@@ -223,12 +267,15 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
             backButton,
             forwardButton,
             reloadButton,
-            urlField,
+            urlContainer,
             pointerLockButton,
             desktopModeButton,
+            touchControlsButton,
             fullscreenButton,
             sensitivityBadgeButton,
-            settingsButton
+            settingsButton,
+            moreButton,
+            endEditingButton
         ].forEach { contentStack.addArrangedSubview($0) }
 
         NSLayoutConstraint.activate([
@@ -247,7 +294,15 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
             contentStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -10),
             contentStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
 
-            urlField.heightAnchor.constraint(equalToConstant: 36),
+            urlContainer.heightAnchor.constraint(equalToConstant: 36),
+            urlField.topAnchor.constraint(equalTo: urlContainer.topAnchor),
+            urlField.bottomAnchor.constraint(equalTo: urlContainer.bottomAnchor),
+            urlField.leadingAnchor.constraint(equalTo: searchEngineButton.trailingAnchor, constant: 3),
+            urlField.trailingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: -4),
+            searchEngineButton.topAnchor.constraint(equalTo: urlContainer.topAnchor),
+            searchEngineButton.bottomAnchor.constraint(equalTo: urlContainer.bottomAnchor),
+            searchEngineButton.leadingAnchor.constraint(equalTo: urlContainer.leadingAnchor),
+            searchEngineButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             pointerLockButton.heightAnchor.constraint(equalToConstant: 34),
             sensitivityBadgeButton.heightAnchor.constraint(equalToConstant: 32),
 
@@ -262,10 +317,10 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
             progressBar.heightAnchor.constraint(equalToConstant: 2)
         ])
 
-        updateCompactVisibility()
+        updateAdaptiveButtonVisibility()
     }
 
-    private func makeIconButton(symbol: String, accessibilityLabel: String, action: Selector) -> UIButton {
+    private func makeIconButton(symbol: String, accessibilityLabel: String, action: Selector?) -> UIButton {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(
             systemName: symbol,
@@ -276,16 +331,54 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
 
         let button = UIButton(configuration: config)
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        let width = button.widthAnchor.constraint(equalToConstant: 34)
+        width.priority = UILayoutPriority(999) // A hidden stack item collapses to zero.
+        width.isActive = true
         button.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        button.addTarget(self, action: action, for: .touchUpInside)
+        if let action { button.addTarget(self, action: action, for: .touchUpInside) }
         button.accessibilityLabel = accessibilityLabel
         return button
     }
 
-    private func updateCompactVisibility() {
-        let isCompact = traitCollection.horizontalSizeClass == .compact
-        sensitivityBadgeButton.isHidden = isCompact
+    // Keep the engine selector and game controls reachable even in portrait and Split View.
+    private func updateAdaptiveButtonVisibility() {
+        let width = bounds.width - safeAreaInsets.left - safeAreaInsets.right
+        let narrow = width < 680
+        let editing = urlField.isFirstResponder && narrow
+        endEditingButton.isHidden = !editing
+        homeButton.isHidden = editing || (isShowingHome && narrow)
+        backButton.isHidden = editing || isShowingHome || (narrow && (!backButton.isEnabled || width < 390))
+        forwardButton.isHidden = isShowingHome || narrow
+        reloadButton.isHidden = isShowingHome || narrow
+        pointerLockButton.isHidden = isShowingHome || narrow
+        desktopModeButton.isHidden = isShowingHome || narrow
+        touchControlsButton.isHidden = isShowingHome || editing
+        fullscreenButton.isHidden = isShowingHome || narrow
+        sensitivityBadgeButton.isHidden = width < 810
+        settingsButton.isHidden = editing || (!isShowingHome && narrow)
+        moreButton.isHidden = editing || isShowingHome || !narrow
+    }
+
+    private func updateMoreMenu() {
+        func item(_ title: String, _ icon: String, enabled: Bool = true, action: @escaping (BrowserTopBarView) -> Void) -> UIAction {
+            UIAction(title: title, image: UIImage(systemName: icon), attributes: enabled ? [] : .disabled) { [weak self] _ in
+                if let self { action(self) }
+            }
+        }
+        moreButton.menu = UIMenu(children: [
+            item("Back", "chevron.left", enabled: backButton.isEnabled) { $0.handleBack() },
+            item("Forward", "chevron.right", enabled: forwardButton.isEnabled) { $0.handleForward() },
+            item(isLoadingState ? "Stop" : "Reload", isLoadingState ? "xmark" : "arrow.clockwise") { $0.handleReload() },
+            item("Lock Mouse", "cursorarrow.motionlines") { $0.handlePointerLock() },
+            item(isDesktopModeState ? "Request Mobile Site" : "Request Desktop Site", isDesktopModeState ? "iphone" : "desktopcomputer") { $0.handleDesktopMode() },
+            item("Full Screen", "arrow.up.left.and.arrow.down.right") { $0.handleFullscreen() },
+            item("Settings", "gearshape.fill") { $0.handleSettings() }
+        ])
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateAdaptiveButtonVisibility()
     }
 
     // MARK: - Public Updates
@@ -295,9 +388,8 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
         backButton.isEnabled = !isShowingHome && canGoBack
         forwardButton.isEnabled = !isShowingHome && canGoForward
         reloadButton.isEnabled = !isShowingHome
-        fullscreenButton.isHidden = isShowingHome
-        pointerLockButton.isHidden = isShowingHome
-        desktopModeButton.isHidden = isShowingHome
+        updateMoreMenu()
+        updateAdaptiveButtonVisibility()
         urlField.rightViewMode = isShowingHome ? .never : .unlessEditing
 
         backButton.alpha = backButton.isEnabled ? 1.0 : 0.35
@@ -317,7 +409,10 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
     }
 
     func updateLoading(isLoading: Bool, progress: Float) {
-        self.isLoadingState = isLoading
+        if isLoadingState != isLoading {
+            isLoadingState = isLoading
+            updateMoreMenu()
+        }
         let symbolName = isLoading ? "xmark" : "arrow.clockwise"
         var config = reloadButton.configuration
         config?.image = UIImage(
@@ -348,7 +443,43 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
 
     func updateDesktopMode(isDesktop: Bool) {
         isDesktopModeState = isDesktop
+        updateMoreMenu()
         updateDesktopModeButton()
+    }
+
+    func updateSearchEngine(_ engine: SearchEngine) {
+        var config = searchEngineButton.configuration
+        config?.title = engine.displayName
+        searchEngineButton.configuration = config
+        searchEngineButton.accessibilityLabel = "Search engine: \(engine.displayName)"
+
+        func action(for option: SearchEngine) -> UIAction {
+            UIAction(title: option.displayName, state: option == engine ? .on : .off) { [weak self] _ in
+                guard let self else { return }
+                self.delegate?.topBar(self, didSelectSearchEngine: option)
+            }
+        }
+        let web = UIMenu(options: .displayInline, children: SearchEngine.allCases.filter { !$0.isGameSearch }.map(action(for:)))
+        let games = UIMenu(options: .displayInline, children: SearchEngine.allCases.filter { $0.isGameSearch }.map(action(for:)))
+        searchEngineButton.menu = UIMenu(title: "Search With", children: [web, games])
+
+        urlField.attributedPlaceholder = NSAttributedString(
+            string: "Search or enter URL",
+            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.42)]
+        )
+    }
+
+    func updateTouchControls(isEnabled: Bool) {
+        var config = touchControlsButton.configuration
+        config?.image = UIImage(
+            systemName: isEnabled ? "gamecontroller.fill" : "gamecontroller",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        )
+        config?.baseForegroundColor = isEnabled
+            ? UIColor(red: 0.45, green: 0.66, blue: 1.0, alpha: 1.0)
+            : UIColor.white.withAlphaComponent(0.75)
+        touchControlsButton.configuration = config
+        touchControlsButton.accessibilityValue = isEnabled ? "On" : "Off"
     }
 
     func updateBookmarkState(isBookmarked: Bool) {
@@ -435,6 +566,7 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
 
     // MARK: - Actions
 
+    @objc private func handleEndEditing() { urlField.resignFirstResponder() }
     @objc private func handleHome() { delegate?.topBarDidTapHome(self) }
     @objc private func handleBack() { delegate?.topBarDidTapBack(self) }
     @objc private func handleForward() { delegate?.topBarDidTapForward(self) }
@@ -443,19 +575,22 @@ final class BrowserTopBarView: UIView, UITextFieldDelegate {
     @objc private func handlePointerLock() { delegate?.topBarDidTapPointerLockToggle(self) }
     @objc private func handleDesktopMode() { delegate?.topBarDidTapDesktopModeToggle(self) }
     @objc private func handleFullscreen() { delegate?.topBarDidTapFullscreen(self) }
+    @objc private func handleTouchControls() { delegate?.topBarDidTapTouchControls(self) }
     @objc private func handleSettings() { delegate?.topBarDidTapSettings(self) }
 
     // MARK: - UITextFieldDelegate
 
     func textFieldDidBeginEditing(_ textField: UITextField) {
-        urlField.layer.borderColor = UIColor(red: 0.45, green: 0.58, blue: 1.0, alpha: 0.85).cgColor
+        updateAdaptiveButtonVisibility()
+        urlContainer.layer.borderColor = UIColor(red: 0.45, green: 0.58, blue: 1.0, alpha: 0.85).cgColor
         DispatchQueue.main.async {
             textField.selectAll(nil)
         }
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
-        urlField.layer.borderColor = UIColor.white.withAlphaComponent(0.10).cgColor
+        updateAdaptiveButtonVisibility()
+        urlContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.10).cgColor
         delegate?.topBarDidEndEditingURL(self)
     }
 

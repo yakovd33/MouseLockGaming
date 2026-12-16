@@ -13,7 +13,11 @@ final class GameBrowserViewController: UIViewController {
     private var isPointerLocked = false
 
     /// True while the user holds Shift+Ctrl during Pointer Lock to temporarily reveal the cursor.
-    private var isCursorTemporarilyRevealed = false
+    private var isShiftControlHeld = false
+    private var isShowingGameControls = false
+    private var isCursorTemporarilyRevealed: Bool {
+        isPointerLocked && (isShiftControlHeld || isShowingGameControls)
+    }
 
     /// True while a text field in the page has focus; game key forwarding is paused so typing works.
     private var isTextInputFocused = false
@@ -98,6 +102,9 @@ final class GameBrowserViewController: UIViewController {
 
     private var webView: WKWebView!
     private let topBar = BrowserTopBarView()
+    private let touchControls = TouchControlsOverlayView()
+    private var touchMouseButtons = 0
+    private var lastGamepadWanted = false
     private var homeHostingController: UIHostingController<HomeView>?
 
     private var webViewTopToBarConstraint: NSLayoutConstraint!
@@ -138,11 +145,32 @@ final class GameBrowserViewController: UIViewController {
         button.layer.borderWidth = 0.85
         button.layer.cornerRadius = 14
         button.clipsToBounds = true
-        button.alpha = 0
-        button.isHidden = true
         button.accessibilityLabel = "Exit Full Screen"
         button.addTarget(self, action: #selector(handleExitFullscreenOrRevealBar), for: .touchUpInside)
         return button
+    }()
+
+    private lazy var floatingGamepad: UIButton = {
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = TouchControlStyle.base
+        config.background.strokeColor = TouchControlStyle.action.withAlphaComponent(0.5)
+        config.background.strokeWidth = 1
+        config.contentInsets = .zero
+        let button = UIButton(configuration: config)
+        button.accessibilityLabel = "Game Controls"
+        button.addTarget(self, action: #selector(presentGameControls), for: .touchUpInside)
+        return button
+    }()
+
+    private lazy var floatingBar: UIStackView = {
+        let stack = UIStackView(arrangedSubviews: [exitFullscreenPill, floatingGamepad])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 6
+        stack.isHidden = true
+        return stack
     }()
 
     /// Brief non-interactive HUD banner showing pointer lock, Shift+Ctrl cursor reveal, and desktop mode notices.
@@ -177,6 +205,7 @@ final class GameBrowserViewController: UIViewController {
 
         setupPointerLockEngine()
         setupWebView()
+        setupTouchControls()
         setupTopBarAndOverlays()
         setupHomeOverlay()
         setupObservers()
@@ -237,7 +266,7 @@ final class GameBrowserViewController: UIViewController {
 
         mouseManager.onMouseMove = { [weak self] dx, dy, buttons in
             guard let self, self.isPointerLocked, !self.isCursorTemporarilyRevealed else { return }
-            self.pointerLockBridge.sendMouseMove(dx: dx, dy: dy, buttons: buttons, in: self.webView)
+            self.pointerLockBridge.sendMouseMove(dx: dx, dy: dy, buttons: buttons | self.touchMouseButtons, in: self.webView)
         }
 
         mouseManager.onMouseButton = { [weak self] button, isDown, buttons in
@@ -272,7 +301,7 @@ final class GameBrowserViewController: UIViewController {
         keyboardManager.onKeyEvent = { [weak self] event in
             guard let self, !self.isShowingHome else { return }
             // Key-ups always pass through so keys held in the game are released cleanly.
-            if event.isDown && (self.isTextInputFocused || self.topBar.urlField.isFirstResponder || self.presentedViewController != nil) { return }
+            if event.isDown && (self.isShowingGameControls || self.isTextInputFocused || self.topBar.urlField.isFirstResponder || self.presentedViewController != nil) { return }
             self.pointerLockBridge.sendKeyEvent(event, in: self.webView)
         }
 
@@ -343,16 +372,99 @@ final class GameBrowserViewController: UIViewController {
         }
     }
 
+    private func setupTouchControls() {
+        touchControls.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(touchControls, aboveSubview: webView)
+        NSLayoutConstraint.activate([
+            touchControls.topAnchor.constraint(equalTo: view.topAnchor),
+            touchControls.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            touchControls.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            touchControls.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        touchControls.onKey = { [weak self] key, isDown in
+            guard let self else { return }
+            self.pointerLockBridge.sendTouchKey(key, isDown: isDown, in: self.webView)
+        }
+
+        touchControls.onMouseButton = { [weak self] button, isDown in
+            guard let self else { return }
+            // DOM `buttons` bitmask: left = 1, right = 2, middle = 4.
+            let bit = [0: 1, 1: 4, 2: 2][button] ?? 1
+            if isDown {
+                self.touchMouseButtons |= bit
+            } else {
+                self.touchMouseButtons &= ~bit
+            }
+            self.pointerLockBridge.sendMouseButton(
+                button: button,
+                isDown: isDown,
+                buttons: self.touchMouseButtons,
+                in: self.webView
+            )
+        }
+
+        touchControls.onLook = { [weak self] dx, dy in
+            guard let self, self.isPointerLocked, !self.isCursorTemporarilyRevealed else { return }
+            let gain = Double(self.settings.mouseSensitivity) * 1.5 * self.settings.touchLookSpeed
+            let verticalSign = self.settings.invertY ? -1.0 : 1.0
+            switch self.settings.touchLookOutput {
+            case .mouse:
+                self.pointerLockBridge.sendMouseMove(
+                    dx: Double(dx) * gain,
+                    dy: Double(dy) * gain * verticalSign,
+                    buttons: self.touchMouseButtons,
+                    in: self.webView
+                )
+            case .gamepadStick:
+                self.pointerLockBridge.sendTouchLook(
+                    dx: Double(dx) * gain,
+                    dy: Double(dy) * gain * verticalSign,
+                    in: self.webView
+                )
+            }
+        }
+
+        touchControls.onLookStick = { [weak self] output, x, y in
+            guard let self else { return }
+            let speed = self.settings.touchLookSpeed
+            let vertical = Double(y) * (self.settings.invertY ? -1 : 1)
+            switch output {
+            case .mouse:
+                if x != 0 || y != 0 {
+                    guard !self.isShowingHome, !self.isCursorTemporarilyRevealed,
+                          self.presentedViewController == nil else { return }
+                    if !self.isPointerLocked {
+                        self.setPointerLocked(true, notifyWeb: true, showToast: false, manual: true)
+                    }
+                }
+                let rate = 900 * speed * self.settings.mouseSensitivity
+                self.mouseManager.setCameraVelocity(x: Double(x) * rate, y: vertical * rate)
+            case .gamepadStick:
+                // A held right stick stays deflected until release, unlike a drag gesture.
+                self.pointerLockBridge.sendTouchAxes(.right, x: Double(x) * speed, y: vertical * speed, in: self.webView)
+            }
+        }
+
+        touchControls.onAxes = { [weak self] axis, x, y in
+            guard let self else { return }
+            self.pointerLockBridge.sendTouchAxes(axis, x: Double(x), y: Double(y), in: self.webView)
+        }
+
+        applyTouchControlsState()
+    }
+
     private func setupTopBarAndOverlays() {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.delegate = self
         topBar.updateDesktopMode(isDesktop: settings.requestDesktopSite)
         topBar.updateSensitivity(settings.mouseSensitivity)
+        topBar.updateSearchEngine(settings.searchEngine)
 
         hudToastContainer.addSubview(hudToastLabel)
 
         view.addSubview(topBar)
-        view.addSubview(exitFullscreenPill)
+        view.addSubview(floatingBar)
         view.addSubview(hudToastContainer)
 
         topBarTopConstraint = topBar.topAnchor.constraint(equalTo: view.topAnchor)
@@ -369,11 +481,13 @@ final class GameBrowserViewController: UIViewController {
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            exitFullscreenPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            exitFullscreenPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            exitFullscreenPill.heightAnchor.constraint(equalToConstant: 28),
+            floatingBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            floatingBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            exitFullscreenPill.heightAnchor.constraint(equalToConstant: 32),
+            floatingGamepad.widthAnchor.constraint(equalToConstant: 44),
+            floatingGamepad.heightAnchor.constraint(equalToConstant: 36),
 
-            hudToastContainer.topAnchor.constraint(equalTo: exitFullscreenPill.bottomAnchor, constant: 10),
+            hudToastContainer.topAnchor.constraint(equalTo: floatingBar.bottomAnchor, constant: 10),
             hudToastContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             hudToastContainer.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
             hudToastContainer.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
@@ -394,6 +508,9 @@ final class GameBrowserViewController: UIViewController {
             },
             onOpenSettings: { [weak self] in
                 self?.presentSettingsSheet()
+            },
+            onSubmitSearch: { [weak self] query in
+                self?.openURLString(query)
             }
         )
 
@@ -476,6 +593,21 @@ final class GameBrowserViewController: UIViewController {
             }
             .store(in: &cancellables)
 
+        settings.$searchEngine
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] engine in
+                self?.topBar.updateSearchEngine(engine)
+            }
+            .store(in: &cancellables)
+
+        settings.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.applyTouchControlsState()
+            }
+            .store(in: &cancellables)
+
         settings.$virtualGamepadMode
             .dropFirst()
             .removeDuplicates()
@@ -510,9 +642,46 @@ final class GameBrowserViewController: UIViewController {
 
     private func applyVirtualGamepadState() {
         guard let webView else { return }
-        pointerLockBridge.setVirtualGamepadEnabled(settings.virtualGamepadMode && !isShowingHome, in: webView)
+        let wanted = (settings.virtualGamepadMode || settings.touchControlsNeedGamepad) && !isShowingHome
+        lastGamepadWanted = wanted
+        pointerLockBridge.setVirtualGamepadEnabled(wanted, in: webView)
     }
 
+    private func applyTouchControlsState() {
+            let visible = settings.touchControlsEnabled && !isShowingHome
+            let host = isShowingHome ? nil : webView?.url?.host
+            let layout = settings.touchLayout(forHost: host)
+            touchControls.configure(
+                TouchControlsConfiguration(
+                    layout: layout,
+                    appearance: settings.gamepadAppearance,
+                    moveOutput: settings.touchMoveOutput,
+                    lookOutput: settings.touchLookOutput,
+                    actionOverrides: settings.touchActionOverrides(for: layout),
+                    scale: CGFloat(settings.touchControlsScale),
+                    opacity: CGFloat(settings.touchControlsOpacity),
+                    mirrored: settings.touchControlsMirrored,
+                    haptics: settings.touchHaptics,
+                    positions: [:]
+                )
+            )
+            if !visible {
+                touchControls.releaseAll()
+            }
+            touchControls.isHidden = !visible
+            touchControls.isLookEnabled = visible && isPointerLocked && !isCursorTemporarilyRevealed
+            topBar.updateTouchControls(isEnabled: settings.touchControlsEnabled)
+            var config = floatingGamepad.configuration
+            config?.image = UIImage(systemName: visible ? "gamecontroller.fill" : "gamecontroller")
+            config?.baseForegroundColor = visible ? TouchControlStyle.movement : .white
+            floatingGamepad.configuration = config
+            floatingGamepad.accessibilityValue = visible ? layout.displayName : "Off"
+
+            let gamepadWanted = (settings.virtualGamepadMode || settings.touchControlsNeedGamepad) && !isShowingHome
+            if gamepadWanted != lastGamepadWanted {
+                applyVirtualGamepadState()
+            }
+        }
     // MARK: - Pointer Lock & Shift+Ctrl Cursor Reveal
 
     private func setPointerLocked(_ locked: Bool, notifyWeb: Bool, showToast: Bool = true, manual: Bool = false) {
@@ -524,7 +693,8 @@ final class GameBrowserViewController: UIViewController {
         isPointerLocked = locked
 
         if !locked {
-            isCursorTemporarilyRevealed = false
+            touchControls.releaseAll()
+            isShiftControlHeld = false
             keyboardManager.reset()
         }
 
@@ -564,35 +734,36 @@ final class GameBrowserViewController: UIViewController {
 
         topBar.updatePointerLock(isLocked: locked)
         updateChromeState(animated: true)
+        applyTouchControlsState()
     }
 
     /// Temporarily reveals the cursor while holding Shift+Ctrl during Pointer Lock,
     /// then hides and re-locks the cursor seamlessly when released.
     private func handleShiftControlHeldChanged(_ isHeld: Bool) {
-        guard isPointerLocked else {
-            if isCursorTemporarilyRevealed {
-                isCursorTemporarilyRevealed = false
-                setNeedsUpdateOfPrefersPointerLocked()
-            }
-            return
-        }
+        guard isPointerLocked, isShiftControlHeld != isHeld else { return }
+        isShiftControlHeld = isHeld
+        if !isShowingGameControls { updateCursorReveal() }
+    }
 
-        guard isCursorTemporarilyRevealed != isHeld else { return }
-        isCursorTemporarilyRevealed = isHeld
-
+    private func updateCursorReveal() {
+        let revealed = isCursorTemporarilyRevealed
+        if revealed { touchControls.releaseAll() }
+        applyTouchControlsState()
         // Toggle native OS cursor visibility, WKWebView scroll/pan, JS native-event guard & raw mouse capture
         setNeedsUpdateOfPrefersPointerLocked()
-        webView.scrollView.isScrollEnabled = isHeld
-        webView.scrollView.panGestureRecognizer.isEnabled = isHeld
-        mouseManager.setActive(!isHeld)
-        pointerLockBridge.setCursorPeek(isHeld, in: webView)
+        webView.scrollView.isScrollEnabled = revealed
+        webView.scrollView.panGestureRecognizer.isEnabled = revealed
+        mouseManager.setActive(!revealed)
+        pointerLockBridge.setCursorPeek(revealed, in: webView)
 
-        if isHeld {
+        if isShowingGameControls {
+            hideHUDToast()
+        } else if revealed {
             // Brighten floating exit pill so the user can click it easily while cursor is revealed
             pillDimWorkItem?.cancel()
             UIView.animate(withDuration: 0.15) {
-                if !self.exitFullscreenPill.isHidden {
-                    self.exitFullscreenPill.alpha = 0.96
+                if !self.floatingBar.isHidden {
+                    self.floatingBar.alpha = 0.96
                 }
             }
             showHUDToast(
@@ -619,7 +790,8 @@ final class GameBrowserViewController: UIViewController {
     }
 
     @objc private func handleApplicationWillResignActive() {
-        isCursorTemporarilyRevealed = false
+        touchControls.releaseAll()
+        isShiftControlHeld = false
         keyboardManager.reset()
         endPlaySession()
         if isPointerLocked {
@@ -664,6 +836,7 @@ final class GameBrowserViewController: UIViewController {
         isShowingHome = false
         isFullscreenMode = false
         hasLoadedAnyPage = true
+        applyTouchControlsState()
         beginPlaySession(urlString: url.absoluteString)
 
         homeHostingController?.view.isHidden = true
@@ -686,6 +859,7 @@ final class GameBrowserViewController: UIViewController {
 
         isShowingHome = true
         isFullscreenMode = false
+        applyTouchControlsState()
         endPlaySession()
 
         topBar.urlField.resignFirstResponder()
@@ -746,8 +920,7 @@ final class GameBrowserViewController: UIViewController {
             return httpsURL
         }
 
-        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-        return URL(string: "https://www.google.com/search?q=\(encoded)")
+        return settings.searchEngine.searchURL(for: trimmed)
     }
 
     private func reinstallUserScripts(forceDesktopInput: Bool) {
@@ -762,7 +935,7 @@ final class GameBrowserViewController: UIViewController {
     }
 
     private func focusWebViewForKeyboardInput() {
-        guard !isShowingHome, !topBar.urlField.isFirstResponder else { return }
+        guard !isShowingHome, !isShowingGameControls, !topBar.urlField.isFirstResponder else { return }
         if !webView.isFirstResponder {
             webView.becomeFirstResponder()
         }
@@ -787,19 +960,20 @@ final class GameBrowserViewController: UIViewController {
 
         let showPill = shouldHideTopBar && !isShowingHome
         if showPill {
-            exitFullscreenPill.isHidden = false
+            floatingBar.isHidden = false
             updateExitPillAppearance()
         }
 
         let animations = {
             self.topBar.alpha = shouldHideTopBar ? 0 : 1
-            self.exitFullscreenPill.alpha = showPill ? 0.92 : 0
+            self.floatingBar.alpha = showPill ? 0.92 : 0
             self.view.layoutIfNeeded()
         }
 
         let completion: (Bool) -> Void = { _ in
+            guard showPill == self.isTopBarCurrentlyHidden else { return }
             if !showPill {
-                self.exitFullscreenPill.isHidden = true
+                self.floatingBar.isHidden = true
                 self.pillDimWorkItem?.cancel()
             } else {
                 self.schedulePillDimmingIfNeeded()
@@ -854,12 +1028,12 @@ final class GameBrowserViewController: UIViewController {
 
     private func schedulePillDimmingIfNeeded() {
         pillDimWorkItem?.cancel()
-        guard !exitFullscreenPill.isHidden, !isCursorTemporarilyRevealed else { return }
+        guard !floatingBar.isHidden, !isCursorTemporarilyRevealed else { return }
 
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self, !self.exitFullscreenPill.isHidden, !self.isCursorTemporarilyRevealed else { return }
+            guard let self, !self.floatingBar.isHidden, !self.isCursorTemporarilyRevealed else { return }
             UIView.animate(withDuration: 0.45) {
-                self.exitFullscreenPill.alpha = 0.42
+                self.floatingBar.alpha = 0.68
             }
         }
         pillDimWorkItem = workItem
@@ -1015,6 +1189,35 @@ final class GameBrowserViewController: UIViewController {
         present(hosting, animated: true)
     }
 
+    @objc private func presentGameControls() {
+        guard !isShowingHome, !isShowingGameControls, presentedViewController == nil else { return }
+        topBar.urlField.resignFirstResponder()
+        touchControls.releaseAll()
+        keyboardManager.releaseAllPressedKeys()
+        isShowingGameControls = true
+        if isPointerLocked { updateCursorReveal() }
+
+        let controls = SettingsView(
+            settings: settings,
+            isBrowsing: true,
+            gameControlsOnly: true,
+            siteHost: webView.url?.host
+        )
+        .onDisappear { [weak self] in
+            guard let self else { return }
+            self.isShowingGameControls = false
+            if self.isPointerLocked { self.updateCursorReveal() }
+            self.focusWebViewForKeyboardInput()
+        }
+        let hosting = UIHostingController(rootView: controls)
+        hosting.modalPresentationStyle = .pageSheet
+        hosting.sheetPresentationController?.detents = [.medium(), .large()]
+        hosting.sheetPresentationController?.selectedDetentIdentifier = .large
+        hosting.sheetPresentationController?.prefersGrabberVisible = true
+        hosting.overrideUserInterfaceStyle = .dark
+        present(hosting, animated: true)
+    }
+
     private func presentSettingsSheet() {
         if isPointerLocked {
             setPointerLocked(false, notifyWeb: true, showToast: false)
@@ -1022,6 +1225,7 @@ final class GameBrowserViewController: UIViewController {
         let settingsView = SettingsView(
             settings: settings,
             isBrowsing: !isShowingHome,
+            siteHost: isShowingHome ? nil : webView.url?.host,
             isFullscreen: isFullscreenMode,
             onToggleFullscreen: { [weak self] in
                 guard let self else { return }
@@ -1134,12 +1338,20 @@ extension GameBrowserViewController: BrowserTopBarDelegate {
         settings.requestDesktopSite.toggle()
     }
 
+    func topBarDidTapTouchControls(_ topBar: BrowserTopBarView) {
+        presentGameControls()
+    }
+
     func topBarDidTapFullscreen(_ topBar: BrowserTopBarView) {
         setFullscreenMode(true)
     }
 
     func topBarDidTapSettings(_ topBar: BrowserTopBarView) {
         presentSettingsSheet()
+    }
+
+    func topBar(_ topBar: BrowserTopBarView, didSelectSearchEngine engine: SearchEngine) {
+        settings.searchEngine = engine
     }
 
     func topBarDidEndEditingURL(_ topBar: BrowserTopBarView) {
@@ -1166,9 +1378,11 @@ extension GameBrowserViewController: WKNavigationDelegate {
         if isPointerLocked {
             setPointerLocked(false, notifyWeb: true, showToast: false)
         }
+        touchControls.releaseAll()
         pointerLockBridge.clearAllFrames()
         isTextInputFocused = false
         refreshNavigationButtons()
+        applyTouchControlsState()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

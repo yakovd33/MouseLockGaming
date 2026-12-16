@@ -13,7 +13,8 @@
   // see synthetic events through a proxy that reports them as trusted.
   const TRUSTED_CHECKED_EVENTS = new Set([
     'mousemove', 'mousedown', 'mouseup', 'click',
-    'pointermove', 'pointerdown', 'pointerup', 'wheel'
+    'pointermove', 'pointerdown', 'pointerup', 'wheel',
+    'keydown', 'keyup', 'keypress'
   ]);
   const listenerWrappers = new WeakMap();
   const nativeAddEventListener = EventTarget.prototype.addEventListener;
@@ -62,6 +63,131 @@
   EventTarget.prototype.removeEventListener = function (type, listener, options) {
     return nativeRemoveEventListener.call(this, type, wrapListener(listener, type, options), options);
   };
+
+  // iOS plays Web Audio in a session the Silent switch mutes, while a playing media element switches the
+  // page to the playback session. A silent looping clip started with the first AudioContext fixes that.
+  const audioKeepAlive = (() => {
+    const GESTURE_EVENTS = ['pointerdown', 'touchend', 'mousedown', 'keydown', 'click'];
+    let audio = null;
+    let retryArmed = false;
+
+    function silentWavDataURI() {
+      const sampleRate = 8000;
+      const samples = 4000;
+      const bytes = new Uint8Array(44 + samples);
+      const view = new DataView(bytes.buffer);
+      const writeText = (offset, text) => {
+        for (let i = 0; i < text.length; i++) {
+          bytes[offset + i] = text.charCodeAt(i);
+        }
+      };
+      writeText(0, 'RIFF');
+      view.setUint32(4, 36 + samples, true);
+      writeText(8, 'WAVE');
+      writeText(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate, true);
+      view.setUint16(32, 1, true);
+      view.setUint16(34, 8, true);
+      writeText(36, 'data');
+      view.setUint32(40, samples, true);
+      bytes.fill(128, 44);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return `data:audio/wav;base64,${btoa(binary)}`;
+    }
+
+    function disarmRetry() {
+      if (!retryArmed) {
+        return;
+      }
+      retryArmed = false;
+      for (const type of GESTURE_EVENTS) {
+        nativeRemoveEventListener.call(window, type, onGesture, true);
+      }
+    }
+
+    function armRetry() {
+      if (retryArmed) {
+        return;
+      }
+      retryArmed = true;
+      for (const type of GESTURE_EVENTS) {
+        nativeAddEventListener.call(window, type, onGesture, { capture: true, passive: true });
+      }
+    }
+
+    function tryPlay() {
+      if (!audio || !audio.paused) {
+        return;
+      }
+      try {
+        const result = audio.play();
+        if (result && typeof result.catch === 'function') {
+          result.catch(armRetry);
+        }
+      } catch (_) {
+        armRetry();
+      }
+    }
+
+    function onGesture() {
+      tryPlay();
+      if (audio && !audio.paused) {
+        disarmRetry();
+      }
+    }
+
+    return {
+      ensure() {
+        if (!audio) {
+          try {
+            audio = new Audio();
+            audio.loop = true;
+            audio.preload = 'auto';
+            audio.disableRemotePlayback = true;
+            audio.setAttribute('playsinline', '');
+            audio.src = silentWavDataURI();
+          } catch (_) {
+            audio = null;
+            return;
+          }
+        }
+        tryPlay();
+      },
+      isPlaying() {
+        return Boolean(audio && !audio.paused);
+      }
+    };
+  })();
+
+  for (const name of ['AudioContext', 'webkitAudioContext']) {
+    const NativeAudioContext = window[name];
+    if (typeof NativeAudioContext !== 'function') {
+      continue;
+    }
+    const WrappedAudioContext = function (...args) {
+      if (!new.target) {
+        throw new TypeError(`Failed to construct '${name}': Please use the 'new' operator.`);
+      }
+      audioKeepAlive.ensure();
+      return Reflect.construct(
+        NativeAudioContext,
+        args,
+        new.target === WrappedAudioContext ? NativeAudioContext : new.target
+      );
+    };
+    WrappedAudioContext.prototype = NativeAudioContext.prototype;
+    try {
+      Object.defineProperty(WrappedAudioContext, 'name', { value: name });
+      Object.defineProperty(window, name, { value: WrappedAudioContext, writable: true, configurable: true });
+    } catch (_) {}
+  }
 
   let isLocked = false;
   let isManuallyLocked = false;
@@ -306,6 +432,8 @@
   let rightStickX = 0;
   let rightStickY = 0;
   let rightStickDecayScheduled = false;
+  // Analog stick values from the on-screen joysticks: [leftX, leftY, rightX, rightY].
+  const touchAxes = [0, 0, 0, 0];
 
   const virtualButtons = Array.from({ length: 17 }, () => ({
     pressed: false,
@@ -343,10 +471,10 @@
     const leftX = (pressedKeyCodes.has('KeyD') ? 1 : 0) - (pressedKeyCodes.has('KeyA') ? 1 : 0);
     const leftY = (pressedKeyCodes.has('KeyS') ? 1 : 0) - (pressedKeyCodes.has('KeyW') ? 1 : 0);
 
-    virtualGamepad.axes[0] = leftX;
-    virtualGamepad.axes[1] = leftY;
-    virtualGamepad.axes[2] = Math.max(-1, Math.min(1, rightStickX));
-    virtualGamepad.axes[3] = Math.max(-1, Math.min(1, rightStickY));
+    virtualGamepad.axes[0] = Math.max(-1, Math.min(1, leftX + touchAxes[0]));
+    virtualGamepad.axes[1] = Math.max(-1, Math.min(1, leftY + touchAxes[1]));
+    virtualGamepad.axes[2] = Math.max(-1, Math.min(1, rightStickX + touchAxes[2]));
+    virtualGamepad.axes[3] = Math.max(-1, Math.min(1, rightStickY + touchAxes[3]));
 
     // Standard / PlayStation DualShock mapping (matches PS2 / reVC / retro web ports)
     setVirtualButton(0, pressedKeyCodes.has('ShiftLeft') || pressedKeyCodes.has('ShiftRight')); // Cross (X) / A - Sprint / Accelerate
@@ -665,6 +793,10 @@
   // =========================================================================
 
   window.__lockPlayBridge = {
+    isAudioKeepAlivePlaying() {
+      return audioKeepAlive.isPlaying();
+    },
+
     setNativeKeyboardEnabled(enabled) {
       const next = Boolean(enabled);
       if (next !== nativeKeyboardEnabled) {
@@ -675,7 +807,7 @@
 
     resetKeyboard() {
       for (const [code, entry] of keyboardTargets) {
-        this.key(entry.key, code, entry.keyCode, entry.location, false, false, false, false, false);
+        this.key(entry.key, code, entry.keyCode, entry.location, false, false, false, false, false, true);
       }
       pressedKeyCodes.clear();
       refreshVirtualGamepadState();
@@ -693,6 +825,7 @@
         pressedMouseButtons.clear();
         rightStickX = 0;
         rightStickY = 0;
+        touchAxes.fill(0);
         for (let i = 0; i < virtualButtons.length; i++) {
           setVirtualButton(i, false);
         }
@@ -755,7 +888,31 @@
       } catch (_) {}
     },
 
-    key(key, code, keyCode, location, isDown, shiftKey, ctrlKey, altKey, metaKey) {
+    // On-screen stick: stick 0 drives the left axes, stick 1 the right axes. Needs the virtual gamepad enabled.
+    setTouchAxes(stick, x, y) {
+      const base = stick === 1 ? 2 : 0;
+      touchAxes[base] = Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0;
+      touchAxes[base + 1] = Number.isFinite(y) ? Math.max(-1, Math.min(1, y)) : 0;
+      refreshVirtualGamepadState();
+    },
+
+    // Drag-to-look delta applied to the gamepad right stick only (no mouse events, no pointer lock needed).
+    touchLook(rawDx, rawDy) {
+      if (!virtualGamepadEnabled) {
+        return;
+      }
+      rightStickX = Math.max(-1, Math.min(1, clampDelta(rawDx) / 22));
+      rightStickY = Math.max(-1, Math.min(1, clampDelta(rawDy) / 22));
+      refreshVirtualGamepadState();
+      scheduleRightStickDecay();
+    },
+
+    // On-screen touch controls always dispatch keys, independent of the hardware keyboard mode.
+    touchKey(key, code, keyCode, location, isDown) {
+      this.key(key, code, keyCode, location, isDown, false, false, false, false, true);
+    },
+
+    key(key, code, keyCode, location, isDown, shiftKey, ctrlKey, altKey, metaKey, force = false) {
       if (isDown && isTextInputFocused()) {
         return;
       }
@@ -769,7 +926,7 @@
         refreshVirtualGamepadState();
       }
 
-      if (!nativeKeyboardEnabled) {
+      if (!nativeKeyboardEnabled && !force) {
         return;
       }
 

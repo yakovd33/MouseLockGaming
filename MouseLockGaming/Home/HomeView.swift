@@ -6,9 +6,11 @@ struct HomeView: View {
 
     let onSelectGame: (GameItem) -> Void
     let onOpenSettings: () -> Void
+    let onSubmitSearch: (String) -> Void
 
     @State private var isShowingAddBookmark = false
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @ObservedObject private var playStatsStore = PlayStatsStore.shared
     private let gridColumns: [GridItem] = [
         GridItem(.adaptive(minimum: 220, maximum: 340), spacing: 16, alignment: .top)
@@ -266,14 +268,32 @@ struct HomeView: View {
 
     private var searchField: some View {
         HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.5))
+            Menu {
+                SearchEnginePicker(settings: settings)
+                    .pickerStyle(.inline)
+            } label: {
+                HStack(spacing: 5) {
+                    Text(settings.searchEngine.displayName)
+                    Image(systemName: "chevron.down").font(.caption2.bold())
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(hex: "9BBCFF"))
+                .lineLimit(1)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Search engine")
+            .accessibilityValue(settings.searchEngine.displayName)
 
-            TextField("Search games, tags or URLs", text: $searchText)
+            Divider().frame(height: 20)
+
+            TextField("Search games or URLs", text: $searchText)
+                .focused($searchFocused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .foregroundStyle(.white)
+                .submitLabel(.search)
+                .onSubmit(submitSearch)
 
             if isSearching {
                 Button {
@@ -283,10 +303,25 @@ struct HomeView: View {
                         .foregroundStyle(Color.white.opacity(0.5))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear Search")
+
+                Button(action: submitSearch) {
+                    Image(systemName: "arrow.right.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(Color(hex: "9BBCFF"))
+                }
+                .accessibilityLabel("Search with \(settings.searchEngine.displayName)")
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func submitSearch() {
+        guard isSearching else { return }
+        searchFocused = false
+        onSubmitSearch(searchText)
     }
 
     private var searchResultsSection: some View {

@@ -9,7 +9,7 @@ const source = fs.readFileSync(
   'utf8'
 );
 
-function createPage() {
+function createPage({ audio = false, blockAutoplay = false } = {}) {
   class TestEvent {
     constructor(type, options = {}) {
       this.type = type;
@@ -70,15 +70,39 @@ function createPage() {
   window.webkit = { messageHandlers: { pointerLock: { postMessage: (message) => messages.push(message) } } };
   const navigator = new Navigator();
   const scheduled = [];
+  const audioElements = [];
+  const audioState = { blocked: blockAutoplay };
+  class FakeAudioContext {}
+  class FakeAudio {
+    constructor() {
+      this.paused = true;
+      audioElements.push(this);
+    }
+    setAttribute() {}
+    play() {
+      if (audioState.blocked) {
+        return Promise.reject(new Error('NotAllowedError'));
+      }
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+  if (audio) {
+    window.AudioContext = FakeAudioContext;
+  }
   const context = {
     window, document, navigator, EventTarget, Element, Document, Navigator,
     Event: TestEvent, KeyboardEvent: TestEvent, MouseEvent: TestEvent, PointerEvent: TestEvent,
     performance: { now: () => 1 },
+    btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
     setTimeout: (callback) => scheduled.push(callback),
     requestAnimationFrame: () => {}
   };
+  if (audio) {
+    context.Audio = FakeAudio;
+  }
   vm.runInNewContext(source, context);
-  return { window, document, navigator, messages, scheduled, Event: TestEvent };
+  return { window, document, navigator, messages, scheduled, Event: TestEvent, audioElements, audioState, FakeAudioContext };
 }
 
 function key(bridge, code, isDown) {
@@ -121,6 +145,86 @@ test('compatibility mode forwards mapped keys to the focused element and preserv
   const textEvent = new Event('keydown', { code: 'KeyW' });
   window.dispatchEvent(textEvent);
   assert.equal(textEvent.defaultPrevented, false);
+});
+
+test('touch keys reach the game without compatibility mode and are released on reset', () => {
+  const { window, document, navigator } = createPage();
+  const bridge = window.__lockPlayBridge;
+  const game = new document.canvas.constructor('DIV');
+  document.activeElement = game;
+  bridge.setVirtualGamepadEnabled(true);
+
+  bridge.touchKey('w', 'KeyW', 87, 0, true);
+  assert.deepEqual(game.events.map((event) => event.type), ['keydown', 'keypress']);
+  assert.equal(game.events[0].code, 'KeyW');
+  assert.equal(navigator.getGamepads()[0].axes[1], -1);
+
+  bridge.resetKeyboard();
+  assert.deepEqual(game.events.map((event) => event.type), ['keydown', 'keypress', 'keyup']);
+  assert.equal(navigator.getGamepads()[0].axes[1], 0);
+
+  bridge.touchKey('w', 'KeyW', 87, 0, true);
+  bridge.touchKey('w', 'KeyW', 87, 0, false);
+  assert.equal(game.events.at(-1).type, 'keyup');
+});
+
+test('touch sticks and look drive the virtual gamepad axes and release cleanly', () => {
+  const { window, navigator } = createPage();
+  const bridge = window.__lockPlayBridge;
+  bridge.touchLook(22, -22);
+  assert.equal(navigator.getGamepads().length, 0);
+
+  bridge.setVirtualGamepadEnabled(true);
+  bridge.setTouchAxes(0, 0.5, -1);
+  bridge.setTouchAxes(1, -0.25, 0.75);
+  assert.deepEqual(Array.from(navigator.getGamepads()[0].axes), [0.5, -1, -0.25, 0.75]);
+
+  key(bridge, 'KeyW', true);
+  bridge.setTouchAxes(0, 0, 0.5);
+  assert.equal(navigator.getGamepads()[0].axes[1], -0.5);
+  bridge.setTouchAxes(1, 0, 0);
+  bridge.touchLook(11, 0);
+  assert.equal(navigator.getGamepads()[0].axes[2], 0.5);
+  bridge.setVirtualGamepadEnabled(false);
+  bridge.setVirtualGamepadEnabled(true);
+  assert.deepEqual(Array.from(navigator.getGamepads()[0].axes), [0, 0, 0, 0]);
+});
+
+test('games that require trusted key events see synthetic keys as trusted', () => {
+  const { window, document } = createPage();
+  const bridge = window.__lockPlayBridge;
+  const game = new document.canvas.constructor('DIV');
+  document.activeElement = game;
+  const seen = [];
+  game.addEventListener('keydown', (event) => seen.push(event.isTrusted));
+  bridge.touchKey('w', 'KeyW', 87, 0, true);
+  assert.deepEqual(seen, [true]);
+});
+
+test('creating an AudioContext starts a silent keep-alive clip, retrying after a blocked autoplay', async () => {
+  const { window, audioElements, FakeAudioContext } = createPage({ audio: true });
+  const bridge = window.__lockPlayBridge;
+  assert.equal(audioElements.length, 0);
+
+  const first = new window.AudioContext();
+  assert.ok(first instanceof FakeAudioContext);
+  assert.equal(audioElements.length, 1);
+  assert.ok(audioElements[0].src.startsWith('data:audio/wav;base64,UklGR'));
+  assert.equal(audioElements[0].loop, true);
+  await Promise.resolve();
+  assert.equal(bridge.isAudioKeepAlivePlaying(), true);
+  new window.AudioContext();
+  assert.equal(audioElements.length, 1);
+  assert.throws(() => window.AudioContext(), /'new' operator/);
+
+  const blocked = createPage({ audio: true, blockAutoplay: true });
+  new blocked.window.AudioContext();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(blocked.window.__lockPlayBridge.isAudioKeepAlivePlaying(), false);
+  blocked.audioState.blocked = false;
+  blocked.window.dispatchEvent(new blocked.Event('pointerdown'));
+  assert.equal(blocked.window.__lockPlayBridge.isAudioKeepAlivePlaying(), true);
 });
 
 test('compatibility mode leaves unmapped, repeated and command-modified native keys alone', () => {
@@ -209,4 +313,30 @@ test('games that require trusted mouse events see synthetic moves as trusted', (
   bridge.setLocked(true, false);
   bridge.move(5, 3, 0);
   assert.deepEqual(seen, [true]);
+});
+
+test('Move & Look keeps movement held during camera turns and releases each stick independently', () => {
+  const { window, document, navigator } = createPage();
+  const bridge = window.__lockPlayBridge;
+  document.activeElement = document.canvas;
+  bridge.touchKey('w', 'KeyW', 87, 0, true);
+  bridge.setLocked(true, true);
+  bridge.move(12, -8, 0);
+  bridge.move(12, -8, 0);
+  bridge.setCursorPeek(true);
+  bridge.move(12, -8, 0);
+  bridge.touchKey('w', 'KeyW', 87, 0, false);
+  const events = document.canvas.events.filter(e => ['keydown', 'mousemove', 'keyup'].includes(e.type));
+  assert.deepEqual(events.map(e => e.type), ['keydown', 'mousemove', 'mousemove', 'keyup']);
+  assert.equal(events[1].movementX, 12);
+  assert.equal(events[1].movementY, -8);
+
+  bridge.setLocked(false);
+  bridge.setVirtualGamepadEnabled(true);
+  bridge.setTouchAxes(0, 0, -1);
+  bridge.setTouchAxes(1, 0.6, 0.2);
+  bridge.setTouchAxes(0, 0, 0);
+  assert.deepEqual(Array.from(navigator.getGamepads()[0].axes), [0, 0, 0.6, 0.2]);
+  bridge.setTouchAxes(1, 0, 0);
+  assert.deepEqual(Array.from(navigator.getGamepads()[0].axes), [0, 0, 0, 0]);
 });

@@ -12,6 +12,11 @@
 		100000030000000000000001 /* GameBrowserViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000030000000000000001 /* GameBrowserViewController.swift */; };
 		100000040000000000000001 /* BrowserTopBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000040000000000000001 /* BrowserTopBarView.swift */; };
 		100000050000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000050000000000000001 /* SettingsView.swift */; };
+		100000B10000000000000001 /* TouchControlsOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000B10000000000000001 /* TouchControlsOverlayView.swift */; };
+		100000B50000000000000001 /* TouchLayoutGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000B50000000000000001 /* TouchLayoutGrid.swift */; };
+		100000B30000000000000001 /* WheelMomentum.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000B30000000000000001 /* WheelMomentum.swift */; };
+		100000B40000000000000001 /* SmoothWheelScroller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000B40000000000000001 /* SmoothWheelScroller.swift */; };
+		100000B20000000000000001 /* TouchControlsOptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000B20000000000000001 /* TouchControlsOptions.swift */; };
 		100000060000000000000001 /* MouseManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000060000000000000001 /* MouseManager.swift */; };
 		100000070000000000000001 /* PointerLockBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000070000000000000001 /* PointerLockBridge.swift */; };
 		100000170000000000000001 /* KeyboardModifierMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000180000000000000001 /* KeyboardModifierMonitor.swift */; };
@@ -35,6 +40,11 @@
 		200000030000000000000001 /* GameBrowserViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameBrowserViewController.swift; sourceTree = "<group>"; };
 		200000040000000000000001 /* BrowserTopBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserTopBarView.swift; sourceTree = "<group>"; };
 		200000050000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		200000B10000000000000001 /* TouchControlsOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchControlsOverlayView.swift; sourceTree = "<group>"; };
+		200000B50000000000000001 /* TouchLayoutGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchLayoutGrid.swift; sourceTree = "<group>"; };
+		200000B30000000000000001 /* WheelMomentum.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WheelMomentum.swift; sourceTree = "<group>"; };
+		200000B40000000000000001 /* SmoothWheelScroller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmoothWheelScroller.swift; sourceTree = "<group>"; };
+		200000B20000000000000001 /* TouchControlsOptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchControlsOptions.swift; sourceTree = "<group>"; };
 		200000060000000000000001 /* MouseManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseManager.swift; sourceTree = "<group>"; };
 		200000070000000000000001 /* PointerLockBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointerLockBridge.swift; sourceTree = "<group>"; };
 		200000180000000000000001 /* KeyboardModifierMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardModifierMonitor.swift; sourceTree = "<group>"; };
@@ -107,6 +117,10 @@
 				200000030000000000000001 /* GameBrowserViewController.swift */,
 				200000040000000000000001 /* BrowserTopBarView.swift */,
 				200000050000000000000001 /* SettingsView.swift */,
+				200000B10000000000000001 /* TouchControlsOverlayView.swift */,
+				200000B50000000000000001 /* TouchLayoutGrid.swift */,
+				200000B30000000000000001 /* WheelMomentum.swift */,
+				200000B40000000000000001 /* SmoothWheelScroller.swift */,
 			);
 			path = Browser;
 			sourceTree = "<group>";
@@ -136,6 +150,7 @@
 			isa = PBXGroup;
 			children = (
 				200000110000000000000001 /* AppSettings.swift */,
+				200000B20000000000000001 /* TouchControlsOptions.swift */,
 				200000120000000000000001 /* GameItem.swift */,
 				200000130000000000000001 /* BookmarkStore.swift */,
 				200000A10000000000000001 /* PlayStatsStore.swift */,
@@ -229,6 +244,10 @@
 				100000030000000000000001 /* GameBrowserViewController.swift in Sources */,
 				100000040000000000000001 /* BrowserTopBarView.swift in Sources */,
 				100000050000000000000001 /* SettingsView.swift in Sources */,
+				100000B10000000000000001 /* TouchControlsOverlayView.swift in Sources */,
+				100000B50000000000000001 /* TouchLayoutGrid.swift in Sources */,
+				100000B30000000000000001 /* WheelMomentum.swift in Sources */,
+				100000B40000000000000001 /* SmoothWheelScroller.swift in Sources */,
 				100000060000000000000001 /* MouseManager.swift in Sources */,
 				100000070000000000000001 /* PointerLockBridge.swift in Sources */,
 				100000170000000000000001 /* KeyboardModifierMonitor.swift in Sources */,
@@ -237,6 +256,7 @@
 				100000090000000000000001 /* GameCardView.swift in Sources */,
 				100000100000000000000001 /* AddBookmarkSheet.swift in Sources */,
 				100000110000000000000001 /* AppSettings.swift in Sources */,
+				100000B20000000000000001 /* TouchControlsOptions.swift in Sources */,
 				100000120000000000000001 /* GameItem.swift in Sources */,
 				100000130000000000000001 /* BookmarkStore.swift in Sources */,
 				100000A10000000000000001 /* PlayStatsStore.swift in Sources */,

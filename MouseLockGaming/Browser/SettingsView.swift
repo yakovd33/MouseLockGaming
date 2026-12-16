@@ -5,6 +5,9 @@ struct SettingsView: View {
     @ObservedObject var settings: AppSettings
 
     var isBrowsing: Bool = false
+    var gameControlsOnly = false
+    /// Host of the page being played, used to remember an on-screen layout per site.
+    var siteHost: String? = nil
     var isFullscreen: Bool = false
     var onToggleFullscreen: (() -> Void)? = nil
 
@@ -15,16 +18,25 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                hardwareStatusSection
-                cursorVisibilityNoteSection
-                mouseControlsSection
-                keyboardInputSection
-                browserDisplaySection
-                iphoneAssistiveTouchTipSection
-                keyboardShortcutsSection
-                maintenanceSection
+                if !gameControlsOnly {
+                    hardwareStatusSection
+                    cursorVisibilityNoteSection
+                    mouseControlsSection
+                    keyboardInputSection
+                }
+                touchControlsSection
+                touchCompatibilitySection
+                if gameControlsOnly {
+                    virtualGamepadToggle
+                } else {
+                    searchEngineSection
+                    browserDisplaySection
+                    iphoneAssistiveTouchTipSection
+                    keyboardShortcutsSection
+                    maintenanceSection
+                }
             }
-            .navigationTitle("Settings")
+            .navigationTitle(gameControlsOnly ? "Game Controls" : "Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -199,6 +211,177 @@ struct SettingsView: View {
         }
     }
 
+    private var touchControlsSection: some View {
+        Section {
+            Toggle(isOn: $settings.touchControlsEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Show On-Screen Controls")
+                    Text(gameControlsOnly && !settings.touchControlsEnabled
+                        ? "Choosing a layout turns controls on."
+                        : "Floating joysticks and buttons over the game")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            TouchLayoutGrid(selection: layoutBinding, mirrored: settings.touchControlsMirrored, appearance: settings.gamepadAppearance)
+                .listRowInsets(EdgeInsets(top: 12, leading: 10, bottom: 12, trailing: 10))
+
+            Picker("Gamepad Style", selection: $settings.gamepadAppearance) {
+                ForEach(GamepadAppearance.allCases) { appearance in
+                    Text(appearance.name).tag(appearance)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(effectiveLayout.summary)
+                if effectiveLayout == .moveAndLook && settings.touchLookOutput == .mouse {
+                    Text("The camera stick activates Mouse Lock. Tap the button at the top to unlock.")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let siteHost {
+                Toggle(isOn: siteLayoutBinding(for: siteHost)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Remember Layout for This Site")
+                        Text(siteHost)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Size")
+                    Spacer()
+                    Text(String(format: "%.0f%%", settings.touchControlsScale * 100))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $settings.touchControlsScale, in: 0.7...1.5, step: 0.05)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Opacity")
+                    Spacer()
+                    Text(String(format: "%.0f%%", settings.touchControlsOpacity * 100))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $settings.touchControlsOpacity, in: 0.25...1.0, step: 0.05)
+            }
+
+            Toggle("Left-Handed (Swap Sides)", isOn: $settings.touchControlsMirrored)
+            Toggle("Haptic Feedback", isOn: $settings.touchHaptics)
+
+            NavigationLink {
+                TouchButtonBindingsView(settings: settings, layout: effectiveLayout)
+            } label: {
+                Label("Customize Buttons", systemImage: "slider.horizontal.3")
+            }
+        } header: {
+            Text("On-Screen Controls")
+        } footer: {
+            Text("Tap the gamepad in the toolbar or beside the full-screen button to change controls while playing. In Shooter, lock the mouse and drag on the look area to move the camera.")
+        }
+    }
+
+    private var touchCompatibilitySection: some View {
+        Section {
+            Picker("Movement Output", selection: $settings.touchMoveOutput) {
+                ForEach(TouchMoveOutput.allCases) { output in
+                    Text(output.displayName).tag(output)
+                }
+            }
+            Text(settings.touchMoveOutput.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Picker("Look Output", selection: $settings.touchLookOutput) {
+                ForEach(TouchLookOutput.allCases) { output in
+                    Text(output.displayName).tag(output)
+                }
+            }
+            Text(settings.touchLookOutput.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Look Speed")
+                    Spacer()
+                    Text(String(format: "%.2fx", settings.touchLookSpeed))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $settings.touchLookSpeed, in: 0.3...3.0, step: 0.05)
+            }
+        } header: {
+            Text("On-Screen Controls Compatibility")
+        } footer: {
+            Text("If a game ignores the controls, try another Movement Output: WASD + Arrow Keys covers most keyboard games, and Gamepad Stick is for games that support controllers. Gamepad outputs turn on the virtual gamepad automatically. Remap any button with Customize Buttons if a game uses different keys.")
+        }
+    }
+
+    private var effectiveLayout: TouchControlsLayout {
+        settings.touchLayout(forHost: siteHost)
+    }
+
+    private var layoutBinding: Binding<TouchControlsLayout> {
+        Binding(
+            get: { effectiveLayout },
+            set: { newLayout in
+                if gameControlsOnly { settings.touchControlsEnabled = true }
+                if let siteHost, settings.touchSiteLayouts[siteHost] != nil {
+                    settings.touchSiteLayouts[siteHost] = newLayout.rawValue
+                } else {
+                    settings.touchControlsLayout = newLayout
+                }
+            }
+        )
+    }
+
+    private func siteLayoutBinding(for host: String) -> Binding<Bool> {
+        Binding(
+            get: { settings.touchSiteLayouts[host] != nil },
+            set: { remember in
+                if remember {
+                    settings.touchSiteLayouts[host] = effectiveLayout.rawValue
+                } else {
+                    settings.touchSiteLayouts.removeValue(forKey: host)
+                }
+            }
+        )
+    }
+
+    private var searchEngineSection: some View {
+        Section {
+            SearchEnginePicker(settings: settings)
+        } header: {
+            Text("Search")
+        } footer: {
+            Text("Used when you type something that isn't a web address in the URL bar. Your choice is remembered.")
+        }
+    }
+
+    private var virtualGamepadToggle: some View {
+        Toggle(isOn: $settings.virtualGamepadMode) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Virtual Gamepad")
+                Text("Exposes a standard gamepad mapped from WASD, Space, Shift, E/F and mouse buttons")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var browserDisplaySection: some View {
         Section {
             Toggle(isOn: $settings.requestDesktopSite) {
@@ -219,14 +402,7 @@ struct SettingsView: View {
                 }
             }
 
-            Toggle(isOn: $settings.virtualGamepadMode) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Virtual Gamepad")
-                    Text("Exposes a standard gamepad mapped from WASD, Space, Shift, E/F and mouse buttons")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            virtualGamepadToggle
 
             if isBrowsing, let onToggleFullscreen {
                 Button {
@@ -324,5 +500,76 @@ struct SettingsView: View {
 private extension Double {
     var roundedToTwoDecimals: Double {
         (self * 100).rounded() / 100
+    }
+}
+
+/// Lets each floating button of a layout be reassigned to any key or mouse button.
+struct TouchButtonBindingsView: View {
+    @ObservedObject var settings: AppSettings
+    let layout: TouchControlsLayout
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(layout.remappableButtons, id: \.index) { button in
+                    Picker(button.title, selection: bindingID(for: button.index, default: button.defaultAction)) {
+                        ForEach(TouchBinding.groups, id: \.self) { group in
+                            Section(group) {
+                                ForEach(TouchBinding.bindings(in: group)) { binding in
+                                    Text(binding.displayName).tag(binding.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            } footer: {
+                Text("Changes apply to the \(layout.displayName) layout. If a game doesn't react to a button, assign the key that game uses.")
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    let prefix = "\(layout.rawValue)."
+                    settings.touchBindings = settings.touchBindings.filter { !$0.key.hasPrefix(prefix) }
+                } label: {
+                    Text("Reset Buttons to Defaults")
+                }
+            }
+        }
+        .navigationTitle("\(layout.displayName) Buttons")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func bindingID(for index: Int, default defaultAction: TouchAction) -> Binding<String> {
+        let storageKey = "\(layout.rawValue).\(index)"
+        let defaultID = TouchBinding.id(for: defaultAction)
+        return Binding(
+            get: { settings.touchBindings[storageKey] ?? defaultID },
+            set: { newID in
+                if newID == defaultID {
+                    settings.touchBindings.removeValue(forKey: storageKey)
+                } else {
+                    settings.touchBindings[storageKey] = newID
+                }
+            }
+        )
+    }
+}
+
+struct SearchEnginePicker: View {
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        Picker("Search Engine", selection: $settings.searchEngine) {
+            Section("Web") {
+                ForEach(SearchEngine.allCases.filter { !$0.isGameSearch }) { engine in
+                    Text(engine.displayName).tag(engine)
+                }
+            }
+            Section("Browser Games") {
+                ForEach(SearchEngine.allCases.filter { $0.isGameSearch }) { engine in
+                    Text(engine.displayName).tag(engine)
+                }
+            }
+        }
     }
 }
